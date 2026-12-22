@@ -78,6 +78,8 @@ final class StreamReceiver: ObservableObject {
     @Published private(set) var macProtocolVersion = WireProtocol.assumedWhenAbsent
     /// The Mac takes hardware keys on this connection (`welcome.keys`). Main thread.
     private(set) var macAcceptsKeys = false
+    /// The Mac takes hover and buttons (`welcome.pointer`). Main thread.
+    private(set) var macAcceptsPointer = false
 
     /// True when the connected Mac understands pencil/proximity wire messages.
     var macSupportsPencilWire: Bool { macProtocolVersion >= WireProtocol.pencilWireVersion }
@@ -911,8 +913,10 @@ final class StreamReceiver: ObservableObject {
             // old Mac can't diagnose that itself, so we surface it here.
             let macPV = obj["pv"] as? Int ?? WireProtocol.assumedWhenAbsent
             let keys = obj["keys"] as? Bool ?? false
+            let pointer = obj["pointer"] as? Bool ?? false
             DispatchQueue.main.async {
                 self.macAcceptsKeys = keys
+                self.macAcceptsPointer = pointer
                 self.macProtocolVersion = macPV
             }
             if macPV < WireProtocol.minSupportedPeer {
@@ -1182,6 +1186,14 @@ final class StreamReceiver: ObservableObject {
     /// Two-finger scroll: dx/dy in video pixels (natural-scrolling sign).
     func sendScroll(dx: Double, dy: Double) {
         sendControl(["type": "scroll", "dx": dx, "dy": dy])
+    }
+
+    /// The device's own trackpad or mouse. `phase` is "move", "down" or "up".
+    func sendPointer(phase: String, x: Double, y: Double, secondary: Bool = false) {
+        var msg: [String: Any] = ["type": WireMessage.pointer, "phase": phase, "x": x, "y": y,
+                                  "b": secondary ? 1 : 0]
+        if let offset = clockOffsetMs { msg["t"] = nowMs + offset }
+        sendControl(msg)
     }
 
     /// A hardware key, as its USB HID usage (physical position).
@@ -1956,6 +1968,7 @@ final class StreamReceiver: ObservableObject {
             if !value {
                 self.macProtocolVersion = WireProtocol.assumedWhenAbsent
                 self.macAcceptsKeys = false
+                self.macAcceptsPointer = false
             }
         }
         if !value { setStatus("Ready to connect") }

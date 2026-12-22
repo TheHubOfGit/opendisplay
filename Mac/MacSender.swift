@@ -185,6 +185,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var helloContinuation: CheckedContinuation<PhoneInfo, Error>?
     private var inputInjector: InputInjector?
     private let keyInjector = KeyInjector()
+    private let pointerInjector = PointerInjector()
 
     // Liveness: both sides ping every 2s; if nothing arrives for 5s the link
     // is half-open (e.g. usbmuxd accepted but the device is gone) — reconnect.
@@ -1440,7 +1441,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() {
         stopped = true
         portal.stop()
-        keyInjector.releaseAll()
+        releaseRemoteInput()
         invalidateCapturePipeline(discardingLastFrame: true)
         stopCursorPositionEcho()
         cursorImageTimer?.cancel()
@@ -1509,6 +1510,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // refusals, service withdrawal) can conclude "gone" repeatedly while the
     // stop is in flight — report once so the log tells the story once.
     private var goneReported = false
+
+    /// Nothing the receiver pressed may outlive its connection or its focus.
+    private func releaseRemoteInput() {
+        keyInjector.releaseAll()
+        pointerInjector.releaseAll()
+    }
 
     /// Declare the device gone and end the session (must be called on `queue`).
     private func reportGone(_ reason: String) {
@@ -1753,7 +1760,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lastCursorSent = (-1, -1, false)
             self.cursorSessionGeneration = readyGeneration
         }
-        keyInjector.releaseAll()   // whatever the previous connection still held
+        releaseRemoteInput()   // whatever the previous connection still held
         everConnected = true
         awaitingWake = false
         consecutiveRefusals = 0
@@ -2209,7 +2216,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         connectionReady = false
-        keyInjector.releaseAll()
+        releaseRemoteInput()
         // Whatever this session rode is gone; deciding to redial means it is
         // an ordinary reconnecting session now. A stale direct-link flag here
         // would let the first dial hiccup end the session via linkDied.
@@ -2580,6 +2587,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func noteInputLatency(_ message: [String: Any]) {
+        guard let t = message["t"] as? Double else { return }
+        let delta = Date().timeIntervalSince1970 * 1000 - t
+        guard delta > -50, delta < 1000 else { return }
+        inputLatencies.append(max(delta, 0))
+        if inputLatencies.count > 240 { inputLatencies.removeFirst(120) }
+    }
+
     private func handleControl(_ payload: Data) {
         lastReceived = Date()
         guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
@@ -2686,7 +2701,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         case "scroll":
             if let dx = obj["dx"] as? Double, let dy = obj["dy"] as? Double {
-                inputInjector?.handleScroll(dx: dx, dy: dy)
+                inputInjector?.handleScroll(dx: dx, dy: dy, flags: keyInjector.modifierFlags)
             }
         case "pencil":
             if let phase = obj["phase"] as? String,
@@ -2712,19 +2727,22 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                let y = obj["y"] as? Double {
                 inputInjector?.handleProximity(entering: entering, x: x, y: y)
             }
+        case WireMessage.pointer:
+            if let phase = obj["phase"] as? String,
+               let x = obj["x"] as? Double, let y = obj["y"] as? Double,
+               let button = PointerInjector.Button(rawValue: obj["b"] as? Int ?? 0),
+               let displayID = inputInjector?.displayID {
+                pointerInjector.handle(phase: phase, x: x, y: y, button: button,
+                                       in: CGDisplayBounds(displayID), flags: keyInjector.modifierFlags)
+                noteInputLatency(obj)
+            }
         case WireMessage.key:
             if let usage = obj["u"] as? Int, let down = obj["down"] as? Bool {
                 keyInjector.handle(usage: usage, down: down, capsLock: obj["caps"] as? Bool ?? false)
-                if let t = obj["t"] as? Double {
-                    let delta = Date().timeIntervalSince1970 * 1000 - t
-                    if delta > -50, delta < 1000 {
-                        inputLatencies.append(max(delta, 0))
-                        if inputLatencies.count > 240 { inputLatencies.removeFirst(120) }
-                    }
-                }
+                noteInputLatency(obj)
             }
         case WireMessage.keysUp:
-            keyInjector.releaseAll()
+            releaseRemoteInput()
         case "kf":
             // The phone's decoder lost sync (e.g. it attached mid-GOP and
             // periodic keyframes are off) — force an IDR on the next frame.
@@ -3135,7 +3153,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Identify ourselves to the receiver: our protocol version and the oldest
     /// receiver version we still support.
     private func sendWelcome() {
-        sendJSONFrame("{\"type\":\"\(WireMessage.welcome)\",\"pv\":\(WireProtocol.version),\"min\":\(WireProtocol.minSupportedPeer),\"keys\":true}")
+        sendJSONFrame("{\"type\":\"\(WireMessage.welcome)\",\"pv\":\(WireProtocol.version),\"min\":\(WireProtocol.minSupportedPeer),\"keys\":true,\"pointer\":true}")
     }
 
 

@@ -127,6 +127,9 @@ final class DeviceSession: ObservableObject, Identifiable {
     // error text remains. A failed session must never swallow a fresh
     // connect for its device the way a live one does.
     @Published var failed = false
+    let startedAt = Date()
+    /// Started to bring back a session that ended on its own: keep trying.
+    var isComeback = false
     // Receiver's per-install identity (from hello) — the key for recognizing
     // the same physical device across USB and WiFi.
     var deviceID: String?
@@ -255,7 +258,9 @@ final class SenderController: ObservableObject {
     //    reshuffle — the earlier no-switching policy existed because
     //    migration used to mean destroying and recreating the session.
     //  - WiFi devices the user connected before (wifiRemembered) reconnect
-    //    in a short window at LAUNCH only — never mid-session.
+    //    in a short window at LAUNCH only. A session that ended without the
+    //    user asking (lock, network drop, receiver relaunched) is the
+    //    exception: it comes back by itself, see bringBack.
     // `-autostart NO` disables all auto-connecting, including migrations.
     private var usbDisabled = Set(UserDefaults.standard.stringArray(forKey: "usbDisabled") ?? []) {
         didSet { UserDefaults.standard.set(Array(usbDisabled), forKey: "usbDisabled") }
@@ -302,6 +307,11 @@ final class SenderController: ObservableObject {
     // Every service seen on the cable this run: a Disconnect counts as a
     // cable opt-out even while the record is briefly gone (receiver asleep).
     private var everOnCable: Set<String> = []
+    private var reconnectBackoff = ReconnectBackoff()
+    // WiFi services to reconnect once they reappear: the receiver app quit,
+    // or its session ended while the service was gone. The value turns true
+    // when the record is seen missing, so a stale record is not dialed.
+    private var awaitedServices: [String: Bool] = [:]
 
     init() {
         startBrowsing()
@@ -337,6 +347,7 @@ final class SenderController: ObservableObject {
                 self.endSessionsWhoseServiceVanished()
                 self.autoConnect()
                 self.connectNewlyCabled()
+                self.connectReturnedServices()
             }
         }
         browser.start(queue: .main)
@@ -549,6 +560,53 @@ final class SenderController: ObservableObject {
         autoConnect()
     }
 
+    // MARK: - Bringing sessions back
+
+    /// Reconnect a session that ended without the user asking (#577, #588).
+    /// The replacement holds no virtual display until the receiver answers,
+    /// so waiting costs nothing and moves no windows.
+    private func bringBack(_ session: DeviceSession, awaitingWake: Bool = false) {
+        guard autoConnectEnabled else { return }
+        // Unplugging a Mac receiver's direct cable is how people end it.
+        guard !(session.wired && session.deviceKind == "Mac") else { return }
+        let delay = reconnectBackoff.delay(for: session.id,
+                                           sessionLasted: Date().timeIntervalSince(session.startedAt))
+        Log.info("session \(session.id) ended on its own — reconnecting in \(Int(delay))s")
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self else { return }
+            // Read the paths now: a cable or service may have come or gone.
+            let udid = session.usbUDID ?? { if case .usb(let u) = session.target { return u }; return nil }()
+            if let udid, self.usbDevices.contains(where: { $0.udid == udid }),
+               !self.usbDisabled.contains("usb:\(udid)") {
+                self.connect(to: .usb(udid: udid), awaitingWake: awaitingWake, isComeback: true)
+            } else if let result = self.wifiService(for: session) {
+                guard self.mayReturn(result) else { return }
+                self.connect(to: .wifi(result), awaitingWake: awaitingWake, isComeback: true)
+            } else if let name = session.wifiServiceName {
+                self.awaitedServices[name] = true
+            }
+        }
+    }
+
+    /// Only services the user connected by hand before.
+    private func mayReturn(_ result: NWBrowser.Result) -> Bool {
+        wifiRemembered.contains(ConnectionTarget.wifi(result).sessionID)
+    }
+
+    private func connectReturnedServices() {
+        guard autoConnectEnabled, !awaitedServices.isEmpty else { return }
+        let visible = Set(discovered.compactMap { serviceName(of: $0) })
+        for name in awaitedServices.keys where !visible.contains(name) { awaitedServices[name] = true }
+        for result in discovered {
+            guard let name = serviceName(of: result), awaitedServices[name] == true else { continue }
+            awaitedServices[name] = nil
+            guard mayReturn(result) else { continue }
+            Log.info("\(name) is back — reconnecting")
+            connect(to: .wifi(result), isComeback: true)
+        }
+    }
+
     /// How to dial a cabled device: usbmuxd, or accessory mode for Android.
     private func wiredTransport(udid: String?, port: UInt16) -> SenderTransport {
         if let serial = udid.flatMap(AOA.serial(fromUDID:)) {
@@ -681,7 +739,7 @@ final class SenderController: ObservableObject {
     }
 
     func connect(to target: ConnectionTarget, userInitiated: Bool = false,
-                 awaitingWake: Bool = false) {
+                 awaitingWake: Bool = false, isComeback: Bool = false) {
         let id = target.sessionID
         if let existing = session(for: id) {
             // A failed session holds no pipeline — replace the corpse
@@ -742,8 +800,10 @@ final class SenderController: ObservableObject {
                                identityOffset: identityOffset(for: id),
                                awaitingWake: awaitingWake)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
+        session.isComeback = isComeback
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
+            if let name = session.wifiServiceName { awaitedServices[name] = nil }
         }
         sender.onStatus = { [weak session] text in
             // Retry loops re-announce the same status every second (e.g. the
@@ -776,11 +836,12 @@ final class SenderController: ObservableObject {
         }
         sender.onDisconnected = { [weak self, weak session] in
             // Device unplugged / left the network and stayed gone: end this
-            // session fully (virtual display + capture + indicator). No
-            // transport fallback — reconnecting is the user's call.
+            // session fully (virtual display + capture + indicator), then
+            // wait for the device without one.
             guard let self, let session else { return }
             Log.info("device disconnected — session \(session.id) stopped")
             self.end(session)
+            self.bringBack(session)
         }
         sender.onPeerSleeping = { [weak self, weak session] in
             // The device locked. Unlike a plain disconnect this is a
@@ -789,10 +850,11 @@ final class SenderController: ObservableObject {
             // display) is paired with a replacement session that dials
             // patiently until the device wakes and accepts again.
             guard let self, let session else { return }
-            let target = session.target
             Log.info("session \(session.id) asleep — display down, waiting for wake")
             self.end(session)
-            self.connect(to: target, awaitingWake: true)
+            // Not at once: a locking receiver still accepts for a moment, and
+            // that would rebuild the display on a dark screen.
+            self.bringBack(session, awaitingWake: true)
         }
         sender.onCaptureStoppedByUser = { [weak self, weak session] in
             // The user stopped the capture in the system UI — same intent as
@@ -824,6 +886,9 @@ final class SenderController: ObservableObject {
                 self.receiverClosedOnCable.insert(udid)
             }
             self.end(session)
+            if let name = session.wifiServiceName {
+                self.awaitedServices[name] = self.wifiService(for: session) == nil
+            }
         }
         sessions.append(session)
         Task {
@@ -839,12 +904,15 @@ final class SenderController: ObservableObject {
                 // live-looking session would swallow every future connect.
                 session.failed = true
                 sender.stop()
+                // For example a locked Mac, which refuses a new display.
+                if session.isComeback { self.bringBack(session) }
             }
         }
     }
 
     /// User-initiated disconnect: also opt the device out of auto-connect.
     func disconnect(_ session: DeviceSession) {
+        if let name = session.wifiServiceName { awaitedServices[name] = nil }
         switch session.target {
         case .usb: usbDisabled.insert(session.id)
         case .wifi:

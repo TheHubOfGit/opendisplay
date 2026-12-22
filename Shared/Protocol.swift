@@ -35,6 +35,7 @@ enum WireMessage {
     static let sleeping = "sleeping"                // phone -> Mac: device locked, reconnect on wake
     static let closing = "closing"                  // phone -> Mac: app quit, end the session for good
     static let key = "key"                          // receiver -> Mac: hardware key
+    static let pointer = "pointer"                  // receiver -> Mac: trackpad or mouse
     static let keysUp = "keysUp"                    // receiver -> Mac: release every held key
     static let streamConfig = "streamConfig"        // Mac -> receiver: selected video operating point
     static let power = "power"                      // Mac -> receiver: shut down (PROTOCOL.md 6.6)

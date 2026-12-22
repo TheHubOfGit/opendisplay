@@ -334,6 +334,7 @@ struct OnboardingView: View {
 // MARK: - Settings / help sheet
 
 struct SettingsView: View {
+    @AppStorage("pointerHover") private var pointerHover = true
     @ObservedObject var receiver: StreamReceiver
     @Environment(\.dismiss) private var dismiss
     @AppStorage("showAnalytics") private var showAnalytics = false
@@ -385,6 +386,14 @@ struct SettingsView: View {
                     Text("Name")
                 } footer: {
                     Text("Shown in the WiFi list of OpenDisplay on your computer. iOS hides this \(deviceKind)'s real name from apps, so set it here once.")
+                }
+
+                Section {
+                    Toggle("Mac follows the pointer", isOn: $pointerHover)
+                } header: {
+                    Text("Trackpad and mouse")
+                } footer: {
+                    Text("Tooltips and highlights on the Mac react as you hover. Turn this off if you control the iPad from the Mac with Universal Control and the pointer jumps.")
                 }
 
                 Section {
@@ -816,6 +825,8 @@ struct VideoLayerView: UIViewRepresentable {
         let pan = UIPanGestureRecognizer(target: view, action: #selector(VideoView.didTwoFingerPan(_:)))
         pan.minimumNumberOfTouches = 2
         pan.maximumNumberOfTouches = 2
+        // Fingers only: weighing up a trackpad click would delay its release.
+        pan.allowedTouchTypes = [UITouch.TouchType.direct.rawValue as NSNumber]
         view.addGestureRecognizer(pan)
 
         let pointerHover = UIHoverGestureRecognizer(
@@ -1129,6 +1140,38 @@ struct VideoLayerView: UIViewRepresentable {
             takeKeyboard()
             pointerEcho.pointerHovered(at: CACurrentMediaTime())
             updateCursorVisibility()
+            // While a button is down the touch path reports the movement.
+            guard !pointerDown, receiver?.macAcceptsPointer == true,
+                  UserDefaults.standard.object(forKey: "pointerHover") as? Bool ?? true,
+                  let n = normalized(recognizer.location(in: self)) else { return }
+            receiver?.sendPointer(phase: "move", x: n.x, y: n.y)
+        }
+
+        private var pointerDown = false
+        private var pointerSecondary = false
+
+        /// Trackpad and mouse presses. Unlike a finger, a button press is
+        /// never the start of a two-finger gesture, so it goes out at once.
+        private func sendPointer(_ phase: String, _ touch: UITouch, _ event: UIEvent?) {
+            pointerEcho.pointerHovered(at: CACurrentMediaTime())
+            updateCursorVisibility()
+            guard let receiver, let n = normalized(touch.location(in: self)) else { return }
+            switch phase {
+            case "began":
+                pointerDown = true
+                pointerSecondary = event?.buttonMask.contains(.secondary) ?? false
+                receiver.sendPointer(phase: "down", x: n.x, y: n.y, secondary: pointerSecondary)
+            case "moved":
+                guard pointerDown else { return }
+                for sample in event?.samples(for: touch) ?? [touch] {
+                    guard let p = normalized(sample.location(in: self)) else { continue }
+                    receiver.sendPointer(phase: "move", x: p.x, y: p.y, secondary: pointerSecondary)
+                }
+            default:
+                guard pointerDown else { return }
+                pointerDown = false
+                receiver.sendPointer(phase: "up", x: n.x, y: n.y, secondary: pointerSecondary)
+            }
         }
 
         private func updateCursorLayout() {
@@ -1395,7 +1438,12 @@ struct VideoLayerView: UIViewRepresentable {
             stopGlide()
             takeKeyboard()
             let pencil = touches.filter { isPencil($0) }
-            let finger = touches.filter { isFinger($0) }
+            var finger = touches.filter { isFinger($0) }
+            if pointerDown || receiver?.macAcceptsPointer == true,
+               let pointer = finger.first(where: { $0.type == .indirectPointer }) {
+                finger.remove(pointer)
+                sendPointer(phase, pointer, event)
+            }
             let usePencilWire = receiver?.macSupportsPencilWire ?? false
 
             if !pencil.isEmpty {

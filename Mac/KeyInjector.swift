@@ -47,6 +47,12 @@ final class KeyInjector {
         }
     }
 
+    /// Modifiers held on the receiver's keyboard, for its clicks and scrolls.
+    var modifierFlags: CGEventFlags {
+        lock.lock(); defer { lock.unlock() }
+        return held.reduce(into: []) { if let flag = Self.modifiers[$1] { $0.insert(flag) } }
+    }
+
     /// The peer went away or lost focus: nothing may stay pressed.
     func releaseAll() {
         lock.lock(); defer { lock.unlock() }

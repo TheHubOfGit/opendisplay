@@ -24,7 +24,7 @@ private enum SystemClickMetrics {
 /// move = drag, finger up = button up — i.e. the phone acts as a touchscreen.
 final class InputInjector {
 
-    private let displayID: CGDirectDisplayID
+    let displayID: CGDirectDisplayID
     private var isDown = false
     private var penDown = false
     // A real event source (vs nil) plus non-zero clickState on down/up: menu
@@ -115,7 +115,7 @@ final class InputInjector {
 
     /// dx/dy in display pixels, natural-scrolling sign from the phone.
     /// Scroll events take points, so convert via the display's pixel scale.
-    func handleScroll(dx: Double, dy: Double) {
+    func handleScroll(dx: Double, dy: Double, flags: CGEventFlags = []) {
         let bounds = CGDisplayBounds(displayID)
         let scale = bounds.width > 0 ? Double(CGDisplayPixelsWide(displayID)) / bounds.width : 2
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel,
@@ -123,6 +123,7 @@ final class InputInjector {
                                   wheel1: Int32((dy / scale).rounded()),
                                   wheel2: Int32((dx / scale).rounded()),
                                   wheel3: 0) else { return }
+        event.flags.formUnion(flags)
         event.post(tap: .cghidEventTap)
     }
 

@@ -170,6 +170,8 @@ targets:
       - Mac/InputInjector.swift
       - Mac/KeyInjector.swift
       - Mac/KeepAwake.swift
+      - Mac/PointerInjector.swift
+      - Mac/ReconnectBackoff.swift
       - Mac/Usbmux.swift
       - Mac/TestPatternWindow.swift
       - Mac/PortalWire.swift
@@ -213,6 +215,8 @@ targets:
     info:
       path: iOS/Info.plist
       properties:
+        # Trackpads and mice arrive as pointers with buttons, not as fingers.
+        UIApplicationSupportsIndirectInputEvents: true
         CFBundleDisplayName: OpenDisplay
         CFBundleIconName: AppIcon
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
