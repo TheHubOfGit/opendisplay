@@ -34,6 +34,8 @@ enum WireMessage {
     static let updateRequired = "updateRequired"    // Mac -> phone: peer is below the Mac's floor
     static let sleeping = "sleeping"                // phone -> Mac: device locked, reconnect on wake
     static let closing = "closing"                  // phone -> Mac: app quit, end the session for good
+    static let key = "key"                          // receiver -> Mac: hardware key
+    static let keysUp = "keysUp"                    // receiver -> Mac: release every held key
     static let streamConfig = "streamConfig"        // Mac -> receiver: selected video operating point
     static let power = "power"                      // Mac -> receiver: shut down (PROTOCOL.md 6.6)
 
@@ -74,5 +76,20 @@ struct VideoCapability: Codable, Equatable {
         self.maxHeight = maxHeight
         self.maxFrameRate = maxFrameRate
         self.maxPixelsPerSecond = maxPixelsPerSecond
+    }
+}
+
+/// The sender mirrors cursor positions onto TCP until the UDP channel is
+/// acknowledged, and the TCP copy can arrive first. The first datagram must be
+/// acknowledged even when its position is already known, or the cursor stays
+/// behind the video on TCP. From https://github.com/peetzweg/opendisplay/pull/315.
+struct CursorDatagramHandshake {
+    private var acknowledged = false
+
+    mutating func resetFlow() { acknowledged = false }
+
+    mutating func receive(sequence: UInt64, lastApplied: UInt64) -> (acknowledge: Bool, apply: Bool) {
+        defer { acknowledged = true }
+        return (!acknowledged, sequence > lastApplied)
     }
 }

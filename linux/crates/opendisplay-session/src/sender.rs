@@ -6,7 +6,7 @@ use opendisplay_proto::control::{
     ControlMessage, Cursor, CursorImg, Hello, Pencil, Ping, Pong, Proximity, Scroll, StreamConfig,
     Touch, UpdateRequired, Welcome,
 };
-use opendisplay_proto::video::{Telemetry, encode_video_frame};
+use opendisplay_proto::video::{Telemetry, encode_framed_video_frame};
 use opendisplay_proto::{Deframer, encode_frame, version};
 
 use crate::{CloseReason, LIVENESS_TIMEOUT, Now, PING_INTERVAL, Warned};
@@ -205,10 +205,10 @@ impl SenderSession {
             cap: captured_wall_ms,
             snd: Some(now.wall_ms),
         };
-        let payload = encode_video_frame(Some(&telemetry), annexb);
+        let wire = encode_framed_video_frame(Some(&telemetry), annexb);
         self.counters.video_frames += 1;
-        self.counters.video_bytes += payload.len() as u64;
-        vec![SenderAction::Send(encode_frame(&payload))]
+        self.counters.video_bytes += (wire.len() - 4) as u64;
+        vec![SenderAction::Send(wire)]
     }
 
     /// Announce the selected operating point before the first frame and after

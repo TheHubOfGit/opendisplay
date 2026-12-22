@@ -99,6 +99,24 @@ class AnnexBTest {
             val data = ByteArray(pad) { 7 } + byteArrayOf(0, 0, 0, 1, 9)
             assertEquals(pad, AnnexB.indexOfStartCode(data, 0))
         }
+        // Leading zeros and false 00 00 01 / 00 01 patterns before the real 4-byte code.
+        val tricky = byteArrayOf(0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0x65)
+        assertEquals(6, AnnexB.indexOfStartCode(tricky, 0))
+    }
+
+    @Test
+    fun parsesFractionalAndWhitespaceTelemetryAndZeroCopySlices() {
+        val frame = "{ \"cap\": 1700000000123.5, \"snd\": 1700000000130.25 }".toByteArray() +
+            byteArrayOf(0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 9, 8, 7)
+        val unit = AnnexB.parse(frame)!!
+        assertEquals(1700000000123.5, unit.captureMs!!, 0.0001)
+        assertEquals(1700000000130.25, unit.sendMs!!, 0.0001)
+        assertEquals(2, unit.naluCount)
+        assertEquals(7, unit.naluType(Codec.H264, 0))
+        assertEquals(5, unit.naluType(Codec.H264, 1))
+        assertTrue(unit.naluEquals(0, byteArrayOf(0x67, 1, 2)))
+        assertFalse(unit.naluEquals(0, byteArrayOf(0x67, 1, 3)))
+        assertArrayEquals(byteArrayOf(0x65, 9, 8, 7), unit.copyNalu(1))
     }
 }
 

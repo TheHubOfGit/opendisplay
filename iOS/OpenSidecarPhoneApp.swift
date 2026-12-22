@@ -818,6 +818,23 @@ struct VideoLayerView: UIViewRepresentable {
         pan.maximumNumberOfTouches = 2
         view.addGestureRecognizer(pan)
 
+        let pointerHover = UIHoverGestureRecognizer(
+            target: view, action: #selector(VideoView.pointerHovered(_:)))
+        pointerHover.allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
+        view.addGestureRecognizer(pointerHover)
+
+        // Trackpad and mouse-wheel scrolling carries no touches, so the
+        // two-finger pan above never sees it. No touch types: this one must
+        // not compete with taps and drags.
+        // One each, because only a trackpad glides, not a wheel's notches.
+        for type in [UIScrollTypeMask.continuous, .discrete] {
+            let pointerScroll = UIPanGestureRecognizer(
+                target: view, action: #selector(VideoView.pointerScrolled(_:)))
+            pointerScroll.allowedScrollTypesMask = type
+            pointerScroll.allowedTouchTypes = []
+            view.addGestureRecognizer(pointerScroll)
+        }
+
         // Local cursor echo: position updates ride the ~2ms control path
         // instead of the ~30ms video path, so the pointer feels native.
         receiver.onCursor = { [weak view] x, y, visible in
@@ -838,8 +855,12 @@ struct VideoLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: VideoView, context: Context) {
-        // videoSize arrives after the format description — re-fit the layers.
-        uiView.setNeedsLayout()
+        // videoSize arrives after the format description — re-fit the layers,
+        // without triggering a redundant layout pass on every 1 Hz perf update.
+        if uiView.appliedVideoSize != receiver.videoSize {
+            uiView.appliedVideoSize = receiver.videoSize
+            uiView.setNeedsLayout()
+        }
     }
 
     final class VideoView: UIView {
@@ -848,6 +869,7 @@ struct VideoLayerView: UIViewRepresentable {
         /// AVSampleBufferDisplayLayer path, iPhone only: keeps a ProMotion
         /// panel at 120 Hz while this view shows a moving picture.
         var panelRateHold: PanelRateHold?
+        var appliedVideoSize = CGSize.zero
         let inputEngine = InputCaptureEngine()
 
         private let cursorLayer: CALayer = {
@@ -863,6 +885,7 @@ struct VideoLayerView: UIViewRepresentable {
         private var cursorNormSize = CGSize.zero
         private var cursorNorm = CGPoint(x: 0.5, y: 0.5)
         private var cursorVisible = false
+        private var pointerEcho = PointerEcho()
 
         private var lastLoggedLayout = ""
 
@@ -934,7 +957,85 @@ struct VideoLayerView: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            if window == nil {
+                stopGlide()
+                releaseKeys()
+            } else {
+                takeKeyboard()
+            }
             updatePanelRate()
+        }
+
+        // MARK: Hardware keyboard
+
+        private var heldKeys = HeldKeys()
+        private var appObservers: [NSObjectProtocol] = []
+
+        override var canBecomeFirstResponder: Bool { true }
+
+        override func resignFirstResponder() -> Bool {
+            releaseKeys()
+            return super.resignFirstResponder()
+        }
+
+        /// Keys only reach the first responder. A sheet (settings) has its own
+        /// text fields, so never take the keyboard from under one.
+        private func takeKeyboard() {
+            if appObservers.isEmpty {
+                let center = NotificationCenter.default
+                appObservers = [
+                    center.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                       object: nil, queue: .main) { [weak self] _ in self?.takeKeyboard() },
+                    center.addObserver(forName: UIApplication.willResignActiveNotification,
+                                       object: nil, queue: .main) { [weak self] _ in self?.releaseKeys() },
+                ]
+            }
+            guard !isFirstResponder, let window,
+                  window.rootViewController?.presentedViewController == nil else { return }
+            becomeFirstResponder()
+        }
+
+        deinit { appObservers.forEach(NotificationCenter.default.removeObserver) }
+
+        private func releaseKeys() {
+            if heldKeys.clear() { receiver?.sendKeysUp() }
+        }
+
+        /// Returns the presses that are not ours to handle.
+        private func forward(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
+            guard let receiver, receiver.macAcceptsKeys else { return presses }
+            var rest: Set<UIPress> = []
+            for press in presses {
+                guard let key = press.key else { rest.insert(press); continue }
+                let flags = key.modifierFlags
+                var reported: Set<HeldKeys.Modifier> = []
+                if flags.contains(.control) { reported.insert(.control) }
+                if flags.contains(.shift) { reported.insert(.shift) }
+                if flags.contains(.alternate) { reported.insert(.option) }
+                if flags.contains(.command) { reported.insert(.command) }
+                let usage = key.keyCode.rawValue
+                let changes = down ? heldKeys.press(usage, reported: reported) : heldKeys.release(usage)
+                for change in changes {
+                    receiver.sendKey(usage: change.usage, down: change.down,
+                                     capsLock: flags.contains(.alphaShift))
+                }
+            }
+            return rest
+        }
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let rest = forward(presses, down: true)
+            if !rest.isEmpty { super.pressesBegan(rest, with: event) }
+        }
+
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let rest = forward(presses, down: false)
+            if !rest.isEmpty { super.pressesEnded(rest, with: event) }
+        }
+
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let rest = forward(presses, down: false)
+            if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
         }
 
         /// The screen under a living window can change without a window
@@ -998,9 +1099,10 @@ struct VideoLayerView: UIViewRepresentable {
         func moveCursor(x: Double, y: Double, visible: Bool) {
             cursorNorm = CGPoint(x: x, y: y)
             cursorVisible = visible
+            pointerEcho.macCursorMoved(to: cursorNorm, visible: visible, at: CACurrentMediaTime())
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            cursorLayer.isHidden = !visible || cursorLayer.contents == nil
+            updateCursorVisibility()
             updateCursorLayout()
             CATransaction.commit()
         }
@@ -1011,9 +1113,22 @@ struct VideoLayerView: UIViewRepresentable {
             cursorLayer.contents = image
             cursorLayer.anchorPoint = anchor
             cursorNormSize = normSize
-            cursorLayer.isHidden = !cursorVisible
+            updateCursorVisibility()
             updateCursorLayout()
             CATransaction.commit()
+        }
+
+        private func updateCursorVisibility() {
+            cursorLayer.isHidden = !cursorVisible || cursorLayer.contents == nil
+                || pointerEcho.hidesMacCursor
+        }
+
+        /// The iPad's own pointer (trackpad, mouse) is over the video.
+        @objc func pointerHovered(_ recognizer: UIHoverGestureRecognizer) {
+            guard recognizer.state == .began || recognizer.state == .changed else { return }
+            takeKeyboard()
+            pointerEcho.pointerHovered(at: CACurrentMediaTime())
+            updateCursorVisibility()
         }
 
         private func updateCursorLayout() {
@@ -1050,6 +1165,7 @@ struct VideoLayerView: UIViewRepresentable {
         private var lastNorm: (x: Double, y: Double) = (0.5, 0.5)
 
         @objc func didTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+            pointerEcho.touched(at: CACurrentMediaTime())
             guard let video = receiver?.videoSize, video != .zero else { return }
             switch recognizer.state {
             case .began:
@@ -1075,6 +1191,73 @@ struct VideoLayerView: UIViewRepresentable {
             default:
                 twoFingerActive = false
             }
+        }
+
+        private var lastPointerScroll = CGPoint.zero
+        private var lastPointerScrollTime: CFTimeInterval = 0
+        private var glide: ScrollGlide?
+        private var glideLink: CADisplayLink?
+
+        /// Scrolling with the iPad's own pointer (trackpad, mouse wheel).
+        @objc func pointerScrolled(_ recognizer: UIPanGestureRecognizer) {
+            guard let video = receiver?.videoSize, video != .zero else { return }
+            pointerEcho.touched(at: CACurrentMediaTime())
+            switch recognizer.state {
+            case .began:
+                stopGlide()
+                lastPointerScroll = .zero
+                // Hovering does not move the Mac's cursor, and macOS scrolls
+                // whatever is under it. Put it under the pointer once.
+                if let n = normalized(recognizer.location(in: self)) {
+                    receiver?.sendTouch(phase: "moved", x: n.x, y: n.y)
+                }
+            case .changed, .ended:
+                break
+            default:
+                return
+            }
+            // Also on began and ended: one wheel notch may deliver only those.
+            let t = recognizer.translation(in: self)
+            let dx = t.x - lastPointerScroll.x, dy = t.y - lastPointerScroll.y
+            lastPointerScroll = t
+            let now = CACurrentMediaTime()
+            if dx != 0 || dy != 0 {
+                lastPointerScrollTime = now
+                sendPointerScroll(dx: dx, dy: dy)
+            }
+            // Fingers that rested before lifting meant to stop.
+            if recognizer.state == .ended, recognizer.allowedScrollTypesMask == .continuous,
+               now - lastPointerScrollTime < 0.1 {
+                startGlide(velocity: recognizer.velocity(in: self))
+            }
+        }
+
+        /// Deltas in view points.
+        private func sendPointerScroll(dx: CGFloat, dy: CGFloat) {
+            guard let video = receiver?.videoSize, video != .zero else { return }
+            let scale = (videoRect()?.width ?? bounds.width) / video.width
+            receiver?.sendScroll(dx: dx / scale, dy: dy / scale)
+        }
+
+        private func startGlide(velocity: CGPoint) {
+            stopGlide()
+            guard let new = ScrollGlide(velocity: velocity) else { return }
+            glide = new
+            let link = CADisplayLink(target: self, selector: #selector(glideTick(_:)))
+            link.add(to: .main, forMode: .common)
+            glideLink = link
+        }
+
+        private func stopGlide() {
+            glideLink?.invalidate()
+            glideLink = nil
+            glide = nil
+        }
+
+        @objc private func glideTick(_ link: CADisplayLink) {
+            guard let d = glide?.advance(by: link.targetTimestamp - link.timestamp) else { return }
+            if d != .zero { sendPointerScroll(dx: d.x, dy: d.y) }
+            if glide?.isFinished ?? true { stopGlide() }
         }
 
         // A press is only a click once we know a second finger is not coming.
@@ -1208,6 +1391,9 @@ struct VideoLayerView: UIViewRepresentable {
         }
 
         private func routeTouches(_ phase: String, _ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool) {
+            pointerEcho.touched(at: CACurrentMediaTime())
+            stopGlide()
+            takeKeyboard()
             let pencil = touches.filter { isPencil($0) }
             let finger = touches.filter { isFinger($0) }
             let usePencilWire = receiver?.macSupportsPencilWire ?? false

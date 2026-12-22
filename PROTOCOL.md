@@ -306,6 +306,8 @@ Coordinates use the conventions of section 7.
 | `ping` | pv 1 | `t` | Liveness + clock sync probe |
 | `touch` | pv 1 | `phase`, `x`, `y`, `t`? | Finger input |
 | `scroll` | pv 1 | `dx`, `dy` | Two-finger scroll |
+| `key` | pv 3 (additive) | `u`, `down`, `caps` | Hardware key |
+| `keysUp` | pv 3 (additive) | none | Release every held key |
 | `pencil` | pv 3 | `phase`, `x`, `y`, `pressure`, `azimuth`, `altitude`, `rotation`, `t`? | Stylus input |
 | `proximity` | pv 3 | `entering`, `x`, `y` | Stylus hover enter/leave |
 | `kf` | pv 1 | none | Request an IDR (section 5.3) |
@@ -386,6 +388,16 @@ pixels** (section 7) with **natural-scrolling sign** (content follows the
 fingers: fingers moving down produce positive `dy` and the scrolled content
 moves down).
 
+**`key`** (additive) carries `u` (integer): the USB HID keyboard usage, a
+physical position the sender maps through its own keyboard layout; `down`
+(bool); `caps` (bool): Caps Lock state, which is never sent as a key;
+`t` (optional): as in `touch`.
+Modifiers are ordinary keys. The sender generates key repeat. **`keysUp`**
+releases everything held; the receiver sends it when it loses focus, and the
+sender MUST do the same when the connection ends. A receiver MUST NOT send
+`key` unless `welcome.keys` is true. Over WiFi keys travel unencrypted, like
+the rest of the stream.
+
 **`pencil`** (pv 3) carries `phase` (string): `"down"`, `"move"`, `"up"`,
 or `"hover"`; `x`, `y`: normalized position; `pressure` (number): 0 to 1;
 `azimuth`, `altitude` (numbers): stylus orientation in radians (altitude
@@ -425,7 +437,7 @@ section 4.
 | `ping` | pv 1 | `drops`?, `encDrops`?, `netDrops`?, `pending`?, `inp50`?, `inp95`?, `capFps`? | Liveness + sender health |
 | `cursor` | pv 1 | `x`?, `y`?, `v` | Cursor position/visibility |
 | `cursorImg` | pv 1 | `nw`, `nh`, `ax`, `ay`, `png` | Cursor sprite |
-| `welcome` | pv 2 | `pv`, `min` | Sender's side of the version handshake |
+| `welcome` | pv 2 | `pv`, `min`, `keys` (optional) | Sender's side of the version handshake |
 | `updateRequired` | pv 2 | `target`, `store`, `message` | Peer must update to continue |
 | `streamConfig` | pv 3 (additive) | `codec`, `width`, `height`, `framesPerSecond` | Selected video operating point |
 | `power` | pv 3 (additive) | `action` | Ask the receiver to power off (6.6) |

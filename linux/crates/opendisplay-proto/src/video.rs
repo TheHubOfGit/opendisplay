@@ -37,8 +37,109 @@ impl Telemetry {
         if prefix.is_empty() {
             return Telemetry::default();
         }
+        if let Some(fast) = parse_fast_telemetry(prefix) {
+            return fast;
+        }
         serde_json::from_slice(prefix).unwrap_or_default()
     }
+}
+
+/// Zero-allocation fast path for `{"cap":<num>,"snd":<num>}` telemetry prefixes.
+/// Falls back to `serde_json` on any unexpected syntax or scientific notation.
+fn parse_fast_telemetry(prefix: &[u8]) -> Option<Telemetry> {
+    if prefix.len() < 2 || prefix[0] != b'{' || *prefix.last()? != b'}' {
+        return None;
+    }
+    let mut cap = None;
+    let mut snd = None;
+    let mut i = 1;
+    let end = prefix.len() - 1;
+    while i < end {
+        while i < end && (prefix[i] == b' ' || prefix[i] == b',') {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        if prefix[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let key_start = i;
+        while i < end && prefix[i] != b'"' {
+            i += 1;
+        }
+        if i >= end {
+            return None;
+        }
+        let key = &prefix[key_start..i];
+        i += 1;
+        while i < end && prefix[i] == b' ' {
+            i += 1;
+        }
+        if i >= end || prefix[i] != b':' {
+            return None;
+        }
+        i += 1;
+        while i < end && prefix[i] == b' ' {
+            i += 1;
+        }
+        let (val, next) = parse_ascii_f64(prefix, i, end)?;
+        i = next;
+        match key {
+            b"cap" => cap = Some(val),
+            b"snd" => snd = Some(val),
+            _ => {}
+        }
+    }
+    Some(Telemetry { cap, snd })
+}
+
+fn parse_ascii_f64(buf: &[u8], start: usize, end: usize) -> Option<(f64, usize)> {
+    let mut i = start;
+    if i >= end {
+        return None;
+    }
+    let neg = if buf[i] == b'-' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut int_part: u64 = 0;
+    let mut digits = 0usize;
+    while i < end && buf[i].is_ascii_digit() {
+        if digits >= 18 {
+            return None;
+        }
+        int_part = int_part * 10 + u64::from(buf[i] - b'0');
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    let mut val = int_part as f64;
+    if i < end && buf[i] == b'.' {
+        i += 1;
+        let mut scale = 0.1_f64;
+        let mut frac_digits = 0usize;
+        while i < end && buf[i].is_ascii_digit() {
+            if frac_digits < 15 {
+                val += f64::from(buf[i] - b'0') * scale;
+                scale *= 0.1;
+            }
+            frac_digits += 1;
+            i += 1;
+        }
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+    if i < end && (buf[i] == b'e' || buf[i] == b'E') {
+        return None;
+    }
+    Some((if neg { -val } else { val }, i))
 }
 
 /// H.264 NAL unit types this protocol cares about (`nal_unit_type`, 5 bits).
@@ -74,12 +175,83 @@ impl NalType {
     }
 }
 
+#[inline(always)]
+fn has_zero_byte_u64(v: u64) -> bool {
+    (v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080) != 0
+}
+
 /// Find the first 4-byte start code at or after `from`.
+/// Uses 64-bit SWAR zero-pair detection (`a | b`): skips 8 bytes at a time
+/// whenever no adjacent `00 00` exists (~99.98% of emulation-prevented video bytes).
 fn find_start_code(buf: &[u8], from: usize) -> Option<usize> {
-    if buf.len() < 4 {
-        return None;
+    let end = buf.len().checked_sub(4)?;
+    let mut i = from;
+    if let Some(swar_end) = buf.len().checked_sub(10) {
+        while i <= swar_end {
+            let a = u64::from_ne_bytes(buf[i..i + 8].try_into().unwrap());
+            let b = u64::from_ne_bytes(buf[i + 1..i + 9].try_into().unwrap());
+            if !has_zero_byte_u64(a | b) {
+                i += 8;
+                continue;
+            }
+            let chunk_end = (i + 7).min(end);
+            for j in i..=chunk_end {
+                if buf[j] == 0 && buf[j + 1] == 0 && buf[j + 2] == 0 && buf[j + 3] == 1 {
+                    return Some(j);
+                }
+            }
+            i += 8;
+        }
     }
-    (from..=buf.len() - 4).find(|&i| buf[i..i + 4] == START_CODE)
+    while i <= end {
+        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the first 3-byte (`00 00 01`) or 4-byte (`00 00 00 01`) Annex B start
+/// code at or after `from`, returning `(offset, code_len)`.
+fn find_any_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    let n = buf.len();
+    let last3 = n.checked_sub(3)?;
+    let mut i = from;
+    if let Some(swar_end) = n.checked_sub(10) {
+        while i <= swar_end {
+            let a = u64::from_ne_bytes(buf[i..i + 8].try_into().unwrap());
+            let b = u64::from_ne_bytes(buf[i + 1..i + 9].try_into().unwrap());
+            if !has_zero_byte_u64(a | b) {
+                i += 8;
+                continue;
+            }
+            let chunk_end = (i + 7).min(last3);
+            for j in i..=chunk_end {
+                if buf[j] == 0 && buf[j + 1] == 0 {
+                    if buf[j + 2] == 1 {
+                        return Some((j, 3));
+                    }
+                    if j + 3 < n && buf[j + 2] == 0 && buf[j + 3] == 1 {
+                        return Some((j, 4));
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    while i <= last3 {
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if i + 3 < n && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Iterate the NAL units of an Annex B buffer, splitting on 4-byte start codes
@@ -148,6 +320,20 @@ pub fn encode_video_frame(telemetry: Option<&Telemetry>, annexb: &[u8]) -> Vec<u
         serde_json::to_writer(&mut out, t).expect("telemetry serialises");
     }
     out.extend_from_slice(annexb);
+    out
+}
+
+/// Build a complete length-prefixed wire video frame (`[4-byte BE len][telemetry][annexb]`)
+/// in a single allocation, avoiding the extra full-frame copy of `encode_frame(&encode_video_frame(...))`.
+pub fn encode_framed_video_frame(telemetry: Option<&Telemetry>, annexb: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 48 + annexb.len());
+    out.extend_from_slice(&[0u8; 4]);
+    if let Some(t) = telemetry {
+        serde_json::to_writer(&mut out, t).expect("telemetry serialises");
+    }
+    out.extend_from_slice(annexb);
+    let payload_len = (out.len() - 4) as u32;
+    out[..4].copy_from_slice(&payload_len.to_be_bytes());
     out
 }
 
@@ -377,28 +563,22 @@ impl SpsInfo {
 /// for all but the first NAL of a picture.
 pub fn normalize_start_codes(annexb: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(annexb.len() + 16);
-    let mut i = 0;
-    let n = annexb.len();
-    let mut in_nal = false;
-    while i < n {
-        if i + 3 <= n && annexb[i] == 0 && annexb[i + 1] == 0 {
-            if annexb[i + 2] == 1 {
-                out.extend_from_slice(&START_CODE);
-                i += 3;
-                in_nal = true;
-                continue;
+    let Some((first_pos, first_len)) = find_any_start_code(annexb, 0) else {
+        return out;
+    };
+    let mut pos = first_pos + first_len;
+    loop {
+        out.extend_from_slice(&START_CODE);
+        match find_any_start_code(annexb, pos) {
+            Some((next_pos, next_len)) => {
+                out.extend_from_slice(&annexb[pos..next_pos]);
+                pos = next_pos + next_len;
             }
-            if i + 4 <= n && annexb[i + 2] == 0 && annexb[i + 3] == 1 {
-                out.extend_from_slice(&START_CODE);
-                i += 4;
-                in_nal = true;
-                continue;
+            None => {
+                out.extend_from_slice(&annexb[pos..]);
+                break;
             }
         }
-        if in_nal {
-            out.push(annexb[i]);
-        }
-        i += 1;
     }
     // Trailing zero bytes before a start code belong to the start code in
     // Annex B (trailing_zero_8bits); drop them from the last NAL so a
@@ -407,6 +587,28 @@ pub fn normalize_start_codes(annexb: &[u8]) -> Vec<u8> {
         out.pop();
     }
     out
+}
+
+/// Iterate the NAL units of a raw Annex B stream containing 3- and/or 4-byte
+/// start codes, matching [`normalize_start_codes`] without an intermediate copy.
+fn raw_nal_units(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut pos = find_any_start_code(raw, 0).map(|(p, len)| p + len);
+    std::iter::from_fn(move || {
+        let start = pos?;
+        let (end, next_pos) = match find_any_start_code(raw, start) {
+            Some((p, len)) => (p, Some(p + len)),
+            None => {
+                let mut e = raw.len();
+                while e > start && raw[e - 1] == 0 {
+                    e -= 1;
+                }
+                (e, None)
+            }
+        };
+        pos = next_pos;
+        Some(&raw[start..end])
+    })
+    .filter(|n| !n.is_empty())
 }
 
 /// One access unit (one picture), assembled from a raw Annex B stream and
@@ -425,46 +627,49 @@ pub struct AccessUnit {
 /// (SPS, PPS, SEI) attach to the picture that follows them. Every IDR unit is
 /// guaranteed to start with the most recent SPS and PPS.
 pub fn access_units(raw: &[u8]) -> Vec<AccessUnit> {
-    let stream = normalize_start_codes(raw);
     let mut units = Vec::new();
-    let mut current: Vec<u8> = Vec::new();
+    let mut current: Vec<u8> = Vec::with_capacity(raw.len() + 16);
     let mut current_has_vcl = false;
     let mut current_is_idr = false;
     let mut current_has_sps = false;
     let mut current_has_pps = false;
-    let (mut last_sps, mut last_pps): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+    let (mut last_sps, mut last_pps): (Option<&[u8]>, Option<&[u8]>) = (None, None);
 
     let flush = |current: &mut Vec<u8>,
                  is_idr: bool,
                  has_sps: bool,
                  has_pps: bool,
                  units: &mut Vec<AccessUnit>,
-                 last_sps: &Option<Vec<u8>>,
-                 last_pps: &Option<Vec<u8>>| {
+                 last_sps: Option<&[u8]>,
+                 last_pps: Option<&[u8]>| {
         if current.is_empty() {
             return;
         }
-        let mut annexb = Vec::with_capacity(current.len() + 64);
-        if is_idr {
-            if !has_sps {
-                if let Some(s) = last_sps {
-                    annexb.extend_from_slice(&START_CODE);
-                    annexb.extend_from_slice(s);
-                }
+        let need_sps = is_idr && !has_sps && last_sps.is_some();
+        let need_pps = is_idr && !has_pps && last_pps.is_some();
+        let annexb = if !need_sps && !need_pps {
+            // Fast path: move `current` directly with zero copy.
+            std::mem::take(current)
+        } else {
+            let extra = need_sps.then_some(last_sps.unwrap().len() + 4).unwrap_or(0)
+                + need_pps.then_some(last_pps.unwrap().len() + 4).unwrap_or(0);
+            let mut buf = Vec::with_capacity(current.len() + extra);
+            if need_sps {
+                buf.extend_from_slice(&START_CODE);
+                buf.extend_from_slice(last_sps.unwrap());
             }
-            if !has_pps {
-                if let Some(p) = last_pps {
-                    annexb.extend_from_slice(&START_CODE);
-                    annexb.extend_from_slice(p);
-                }
+            if need_pps {
+                buf.extend_from_slice(&START_CODE);
+                buf.extend_from_slice(last_pps.unwrap());
             }
-        }
-        annexb.extend_from_slice(current);
+            buf.extend_from_slice(current);
+            current.clear();
+            buf
+        };
         units.push(AccessUnit { annexb, is_idr });
-        current.clear();
     };
 
-    for nal in nal_units(&stream) {
+    for nal in raw_nal_units(raw) {
         let ty = NalType::of(nal);
         let first_mb_zero = nal.len() > 1 && (nal[1] & 0x80) != 0;
         let starts_new_picture = match ty {
@@ -481,8 +686,8 @@ pub fn access_units(raw: &[u8]) -> Vec<AccessUnit> {
                 current_has_sps,
                 current_has_pps,
                 &mut units,
-                &last_sps,
-                &last_pps,
+                last_sps,
+                last_pps,
             );
             current_has_vcl = false;
             current_is_idr = false;
@@ -491,11 +696,11 @@ pub fn access_units(raw: &[u8]) -> Vec<AccessUnit> {
         }
         match ty {
             Some(NalType::Sps) => {
-                last_sps = Some(nal.to_vec());
+                last_sps = Some(nal);
                 current_has_sps = true;
             }
             Some(NalType::Pps) => {
-                last_pps = Some(nal.to_vec());
+                last_pps = Some(nal);
                 current_has_pps = true;
             }
             Some(NalType::IdrSlice) => {
@@ -514,8 +719,8 @@ pub fn access_units(raw: &[u8]) -> Vec<AccessUnit> {
         current_has_sps,
         current_has_pps,
         &mut units,
-        &last_sps,
-        &last_pps,
+        last_sps,
+        last_pps,
     );
     units
 }
@@ -671,5 +876,36 @@ mod tests {
             let f = VideoFrame::parse(&u.annexb).unwrap();
             assert_eq!(f.is_idr, u.is_idr);
         }
+    }
+
+    #[test]
+    fn encode_framed_video_frame_matches_two_step_encoding() {
+        let telemetry = Telemetry {
+            cap: Some(1700000000123.5),
+            snd: Some(1700000000130.0),
+        };
+        let annexb = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00];
+        let one_step = encode_framed_video_frame(Some(&telemetry), &annexb);
+        let two_step = crate::framing::encode_frame(&encode_video_frame(Some(&telemetry), &annexb));
+        assert_eq!(one_step, two_step);
+    }
+
+    #[test]
+    fn telemetry_fast_path_and_fallback_match() {
+        assert_eq!(
+            Telemetry::parse_lenient(b"{\"cap\":1700000000123.5,\"snd\":1700000000130}"),
+            Telemetry {
+                cap: Some(1700000000123.5),
+                snd: Some(1700000000130.0),
+            }
+        );
+        // Scientific notation falls back to serde_json cleanly.
+        assert_eq!(
+            Telemetry::parse_lenient(b"{\"cap\":1.7e12,\"snd\":1.7e12}"),
+            Telemetry {
+                cap: Some(1.7e12),
+                snd: Some(1.7e12),
+            }
+        );
     }
 }

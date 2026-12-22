@@ -79,6 +79,9 @@ class VideoDecoder(private val callbacks: Callbacks) {
 
     /** Raised when a frame overflowed the decoder's input buffers (some OMX caps). */
     private var minInputSize = 2 shl 20
+    // Reused on the single input thread to avoid per-frame list/buffer allocations.
+    private var sliceIndices = IntArray(8)
+    private var paramIndices = IntArray(4)
 
     fun start() = thread.start()
 
@@ -168,6 +171,8 @@ class VideoDecoder(private val callbacks: Callbacks) {
      */
     private fun skipBacklog(work: Work.Frame): Boolean {
         val limit = if (decoderLive) MAX_BACKLOG else MAX_STARTUP_BACKLOG
+        // Fast path: avoids allocating a filtered copy of the deque on every frame.
+        if (queue.size <= limit) return false
         val pending = queue.filterIsInstance<Work.Frame>()
         if (pending.size <= limit) return false
         val lastKey = pending.indexOfLast { isKeyframe(it.unit) }
@@ -183,28 +188,39 @@ class VideoDecoder(private val callbacks: Callbacks) {
         return true
     }
 
-    private fun isKeyframe(unit: AccessUnit) =
-        unit.nalus.any { AnnexB.isKeyframeSlice(codec, AnnexB.nalType(codec, it)) }
+    private fun isKeyframe(unit: AccessUnit): Boolean {
+        for (i in 0 until unit.naluCount) {
+            if (AnnexB.isKeyframeSlice(codec, unit.naluType(codec, i))) return true
+        }
+        return false
+    }
 
     private fun handleFrame(work: Work.Frame) {
-        val params = ArrayList<ByteArray>(3)
-        val slices = ArrayList<ByteArray>(work.unit.nalus.size)
+        val unit = work.unit
+        var paramCount = 0
+        var sliceCount = 0
+        var totalSliceBytes = 0
         var keyframe = false
-        for (nalu in work.unit.nalus) {
-            val type = AnnexB.nalType(codec, nalu)
+        for (i in 0 until unit.naluCount) {
+            val type = unit.naluType(codec, i)
             when {
-                AnnexB.isParameterSet(codec, type) -> params.add(nalu)
+                AnnexB.isParameterSet(codec, type) -> {
+                    if (paramCount == paramIndices.size) paramIndices = paramIndices.copyOf(paramIndices.size * 2)
+                    paramIndices[paramCount++] = i
+                }
                 AnnexB.isSkippable(codec, type) -> Unit
                 else -> {
                     if (AnnexB.isKeyframeSlice(codec, type)) keyframe = true
-                    slices.add(nalu)
+                    if (sliceCount == sliceIndices.size) sliceIndices = sliceIndices.copyOf(sliceIndices.size * 2)
+                    sliceIndices[sliceCount++] = i
+                    totalSliceBytes += 4 + unit.naluLength(i)
                 }
             }
         }
         // 5.2: a parameter-set change means a new stream; rebuild the decoder.
-        if (params.isNotEmpty() && !sameParameterSets(params, parameterSets)) {
+        if (paramCount > 0 && !sameParameterSets(unit, paramCount, parameterSets)) {
             teardown()
-            parameterSets = params
+            parameterSets = List(paramCount) { idx -> unit.copyNalu(paramIndices[idx]) }
         }
         val surface = surface ?: return
         if (decoder == null) {
@@ -223,11 +239,17 @@ class VideoDecoder(private val callbacks: Callbacks) {
             }
             awaitingKeyframe = false
         }
-        if (slices.isEmpty()) return
-        queueInput(AnnexB.join(slices), keyframe, work)
+        if (sliceCount == 0) return
+        queueInput(unit, sliceCount, totalSliceBytes, keyframe, work)
     }
 
-    private fun queueInput(data: ByteArray, keyframe: Boolean, work: Work.Frame) {
+    private fun queueInput(
+        unit: AccessUnit,
+        sliceCount: Int,
+        totalSize: Int,
+        keyframe: Boolean,
+        work: Work.Frame,
+    ) {
         val codec = decoder ?: return
         try {
             val index = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
@@ -241,24 +263,29 @@ class VideoDecoder(private val callbacks: Callbacks) {
             }
             val buffer: ByteBuffer = inputBuffer(codec, index)
             buffer.clear()
-            if (data.size > buffer.capacity()) {
+            if (totalSize > buffer.capacity()) {
                 // The next keyframe is just as big: rebuild with room for it,
                 // or this repeats forever.
-                Log.w(TAG, "frame of ${data.size} B exceeds input buffer ${buffer.capacity()} B; rebuilding")
+                Log.w(TAG, "frame of $totalSize B exceeds input buffer ${buffer.capacity()} B; rebuilding")
                 codec.queueInputBuffer(index, 0, 0, 0, 0)
                 droppedFrames++
-                minInputSize = maxOf(minInputSize, data.size * 3 / 2)
+                minInputSize = maxOf(minInputSize, totalSize * 3 / 2)
                 teardown()
                 awaitingKeyframe = true
                 requestKeyframe(force = true)
                 return
             }
-            buffer.put(data)
+            val frame = unit.frame
+            for (s in 0 until sliceCount) {
+                val naluIdx = sliceIndices[s]
+                buffer.put(START_CODE)
+                buffer.put(frame, unit.naluStart(naluIdx), unit.naluLength(naluIdx))
+            }
             val pts = work.receivedNanos / 1000
             inFlight[pts] = work.receivedNanos to work.unit.captureMs
             if (inFlight.size > 256) inFlight.clear()
             val flags = if (keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            codec.queueInputBuffer(index, 0, data.size, pts, flags)
+            codec.queueInputBuffer(index, 0, totalSize, pts, flags)
         } catch (e: IllegalStateException) {
             fail("queue input", e)
         }
@@ -353,8 +380,13 @@ class VideoDecoder(private val callbacks: Callbacks) {
         return null
     }
 
-    private fun sameParameterSets(a: List<ByteArray>, b: List<ByteArray>): Boolean =
-        a.size == b.size && a.indices.all { a[it].contentEquals(b[it]) }
+    private fun sameParameterSets(unit: AccessUnit, count: Int, existing: List<ByteArray>): Boolean {
+        if (count != existing.size) return false
+        for (i in 0 until count) {
+            if (!unit.naluEquals(paramIndices[i], existing[i])) return false
+        }
+        return true
+    }
 
     private fun fail(where: String, e: Exception?) {
         Log.w(TAG, "decoder failed in $where", e)
@@ -448,6 +480,7 @@ class VideoDecoder(private val callbacks: Callbacks) {
 
     private companion object {
         const val TAG = "OpenDisplay"
+        val START_CODE = byteArrayOf(0, 0, 0, 1)
         const val MAX_BACKLOG = 6
         const val MAX_STARTUP_BACKLOG = 90
         const val INPUT_TIMEOUT_US = 20_000L

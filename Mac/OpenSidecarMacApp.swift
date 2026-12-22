@@ -1025,6 +1025,7 @@ final class PermissionMonitor: ObservableObject {
 struct ContentView: View {
     @ObservedObject var controller: SenderController
     @StateObject private var permissions = PermissionMonitor()
+    @ObservedObject private var keepAwake = KeepAwake.shared
     // Optional so the view still compiles/previews without an updater (e.g.
     // if Sparkle ever fails to start); the button just disables itself then.
     let updater: SPUStandardUpdaterController?
@@ -1121,6 +1122,16 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Keep awake with lid closed", isOn: Binding(
+                        get: { keepAwake.isOn || keepAwake.isAsking },
+                        set: { keepAwake.set($0) }))
+                        .disabled(keepAwake.isAsking)
+                    Text("Only while plugged in. Asks for your Mac password, and turns off when OpenDisplay quits.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 LabeledContent("Display layout") {

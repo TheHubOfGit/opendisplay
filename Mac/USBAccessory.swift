@@ -333,6 +333,8 @@ final class AccessoryRelay {
     private let writeQueue = DispatchQueue(label: "aoa.relay.write")
     private let networkQueue = DispatchQueue(label: "aoa.relay.net")
     private let closed = OSAllocatedUnfairLock(initialState: false)
+    // Reused on serial `writeQueue` to avoid allocating an NSMutableData per bulk transfer.
+    private let zeroLengthPacket = NSMutableData()
 
     private init(serial: String, service: io_service_t, interface: IOUSBHostInterface,
                  inPipe: IOUSBHostPipe, outPipe: IOUSBHostPipe, maxPacket: Int,
@@ -528,10 +530,18 @@ final class AccessoryRelay {
         do {
             // No timeout: a phone that stops reading is the session
             // watchdog's call, and close() aborts a parked write.
-            try outPipe.__sendIORequest(with: NSMutableData(data: data), bytesTransferred: &transferred,
-                                        completionTimeout: 0)
+            // Synchronous OUT transfer only reads `data`; avoid copying it.
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let view = NSMutableData(
+                    bytesNoCopy: UnsafeMutableRawPointer(mutating: base),
+                    length: raw.count,
+                    freeWhenDone: false)
+                try outPipe.__sendIORequest(with: view, bytesTransferred: &transferred,
+                                            completionTimeout: 0)
+            }
             if data.count % maxPacket == 0 {
-                try outPipe.__sendIORequest(with: NSMutableData(), bytesTransferred: &transferred,
+                try outPipe.__sendIORequest(with: zeroLengthPacket, bytesTransferred: &transferred,
                                             completionTimeout: 0)
             }
             return true

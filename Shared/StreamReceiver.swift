@@ -76,6 +76,8 @@ final class StreamReceiver: ObservableObject {
     @Published var peerSignal: PeerUpdateSignal?
     /// Mac protocol version from the most recent `welcome` message.
     @Published private(set) var macProtocolVersion = WireProtocol.assumedWhenAbsent
+    /// The Mac takes hardware keys on this connection (`welcome.keys`). Main thread.
+    private(set) var macAcceptsKeys = false
 
     /// True when the connected Mac understands pencil/proximity wire messages.
     var macSupportsPencilWire: Bool { macProtocolVersion >= WireProtocol.pencilWireVersion }
@@ -131,6 +133,7 @@ final class StreamReceiver: ObservableObject {
     /// walks the interface list, and input arrives a thousand times a second.
     private var portalGate: (direct: Bool, at: TimeInterval)?
     private var lastCursorSeq: UInt64 = 0
+    private var cursorHandshake = CursorDatagramHandshake()
     // Cursor channel health for the HUD/stats: how many positions landed and
     // how many datagrams never did (sequence gaps + reordered drops). A
     // stuttering pointer with a healthy count means the drawing side; a low
@@ -140,6 +143,9 @@ final class StreamReceiver: ObservableObject {
     private var cursorPort: UInt16 { port &+ 1 }
     private let queue = DispatchQueue(label: "receiver.video")
     private var buffer = Data()
+    private var bufferOffset = 0
+    // Reused per-frame VCL slice table (offset, length) to avoid per-frame array allocations.
+    private var vclRanges: [(offset: Int, length: Int)] = []
     private var formatDesc: CMVideoFormatDescription?
     #if DEBUG
     private let idleFrameDumper = IdleFrameDumper.makeIfEnabled()
@@ -224,7 +230,10 @@ final class StreamReceiver: ObservableObject {
     // Default OFF: A/B measurement showed the system video layer reaches
     // glass faster than our CAMetalLayer path (iOS gives AVSBDL a dedicated
     // compositor plane). Kept as an experimental toggle + for its metrics.
-    private var useMetalPath: Bool { UserDefaults.standard.bool(forKey: "metalRenderer") }
+    // Cached to avoid a CFPreferences lock/lookup on every video frame; updated
+    // immediately on UserDefaults.didChangeNotification.
+    private var useMetalPath = UserDefaults.standard.bool(forKey: "metalRenderer")
+    private var defaultsObserver: NSObjectProtocol?
 
     /// Called by the renderer's presented handler: maps the CACurrentMediaTime-
     /// based glass timestamp into wall-clock ms and computes true photon e2e.
@@ -389,6 +398,18 @@ final class StreamReceiver: ObservableObject {
         self.maxEncodeWide = maxEncodeWide
         self.maxEncodeHigh = maxEncodeHigh
         displayLayer.videoGravity = .resizeAspect
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            let enabled = UserDefaults.standard.bool(forKey: "metalRenderer")
+            self?.queue.async { self?.useMetalPath = enabled }
+        }
+    }
+
+    deinit {
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
     }
 
     func start(port: UInt16 = 9000) {
@@ -529,10 +550,11 @@ final class StreamReceiver: ObservableObject {
             guard let self, self.cursorListener === udp else { conn.cancel(); return }
             // A UDP "connection" is one remote host:port flow. The newest
             // one is the live sender (a rebuilt sender socket gets a fresh
-            // ephemeral port) and starts its sequence over.
+            // ephemeral port). The sequence belongs to the TCP session, so a
+            // new flow must not rewind what the TCP mirror already advanced.
             self.cursorConnection?.cancel()
             self.cursorConnection = conn
-            self.lastCursorSeq = 0
+            self.cursorHandshake.resetFlow()
             conn.stateUpdateHandler = { [weak self] state in
                 guard let self, self.cursorConnection === conn else { return }
                 if case .failed(let error) = state {
@@ -596,23 +618,34 @@ final class StreamReceiver: ObservableObject {
     /// reorder, and a stale position after a fresh one reads as jitter, so
     /// anything at or below the last seen sequence is dropped.
     private func handleCursorDatagram(_ data: Data) {
+        if let parsed = Self.parseFastCursorDatagram(data) {
+            guard let seq = parsed.seq else { return }
+            guard acceptCursorDatagram(seq) else { return }
+            applyCursorValues(seq: seq, x: parsed.x, y: parsed.y, visible: parsed.visible)
+            return
+        }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               obj["type"] as? String == "cursor",
               let seq = (obj["s"] as? NSNumber)?.uint64Value else { return }
-        // Loss accounting only; the floor itself is enforced in applyCursor,
-        // shared with TCP. Counts run slightly hot during the brief window
-        // where the sender still mirrors to TCP (duplicates read as drops).
-        guard seq > lastCursorSeq else { cursorLostThisWindow += 1; return }
-        if lastCursorSeq == 0 {
-            // First datagram of this flow: tell the sender the channel truly
-            // delivers (UDP .ready proves only a local route — a firewalled
-            // port would otherwise eat the cursor forever, PROTOCOL.md 6.3).
+        guard acceptCursorDatagram(seq) else { return }
+        applyCursor(obj)
+    }
+
+    /// Acknowledges the first datagram of a flow and counts losses. Returns
+    /// whether the position is new. Counts run slightly hot while the sender
+    /// still mirrors to TCP (duplicates read as drops).
+    private func acceptCursorDatagram(_ seq: UInt64) -> Bool {
+        let decision = cursorHandshake.receive(sequence: seq, lastApplied: lastCursorSeq)
+        if decision.acknowledge {
+            // Tell the sender the channel truly delivers (UDP .ready proves
+            // only a local route — a firewalled port would otherwise eat the
+            // cursor forever, PROTOCOL.md 6.3).
             Log.info("cursor channel: receiving datagrams")
             sendControl(["type": "cursorAck"])
-        } else {
-            cursorLostThisWindow += Int(seq - lastCursorSeq - 1)
         }
-        applyCursor(obj)
+        guard decision.apply else { cursorLostThisWindow += 1; return false }
+        if lastCursorSeq > 0 { cursorLostThisWindow += Int(seq - lastCursorSeq - 1) }
+        return true
     }
 
     private func startListener() {
@@ -731,6 +764,7 @@ final class StreamReceiver: ObservableObject {
         portalRefusalLogged = false
         portalGate = nil
         DispatchQueue.main.async { self.onPortalSessionReplaced?() }
+        cursorHandshake.resetFlow()
         lastCursorSeq = 0   // the sender restarts its cursor sequence per session
         cursorPortAnnounced = false
         // Hide the previous sender's cursor: replayed into a fresh video view
@@ -876,7 +910,9 @@ final class StreamReceiver: ObservableObject {
             // older than we support, it's the Mac that needs updating — and an
             // old Mac can't diagnose that itself, so we surface it here.
             let macPV = obj["pv"] as? Int ?? WireProtocol.assumedWhenAbsent
+            let keys = obj["keys"] as? Bool ?? false
             DispatchQueue.main.async {
+                self.macAcceptsKeys = keys
                 self.macProtocolVersion = macPV
             }
             if macPV < WireProtocol.minSupportedPeer {
@@ -942,13 +978,18 @@ final class StreamReceiver: ObservableObject {
     /// after (and override) a newer UDP position. Old senders put no `s` on
     /// TCP frames; those apply unconditionally, as before.
     private func applyCursor(_ obj: [String: Any]) {
-        if let seq = (obj["s"] as? NSNumber)?.uint64Value {
-            guard seq > lastCursorSeq else { return }
-            lastCursorSeq = seq
-        }
+        let seq = (obj["s"] as? NSNumber)?.uint64Value
         let visible = (obj["v"] as? Int ?? 0) == 1
         let x = obj["x"] as? Double ?? 0
         let y = obj["y"] as? Double ?? 0
+        applyCursorValues(seq: seq, x: x, y: y, visible: visible)
+    }
+
+    private func applyCursorValues(seq: UInt64?, x: Double, y: Double, visible: Bool) {
+        if let seq {
+            guard seq > lastCursorSeq else { return }
+            lastCursorSeq = seq
+        }
         cursorUpdatesThisWindow += 1
         DispatchQueue.main.async {
             self.cursorState = (x, y, visible)
@@ -958,6 +999,7 @@ final class StreamReceiver: ObservableObject {
 
     private func resetStreamState() {
         buffer.removeAll(keepingCapacity: true)
+        bufferOffset = 0
         formatDesc = nil
         streamCodec = "h264"
         vps = nil
@@ -1142,6 +1184,17 @@ final class StreamReceiver: ObservableObject {
         sendControl(["type": "scroll", "dx": dx, "dy": dy])
     }
 
+    /// A hardware key, as its USB HID usage (physical position).
+    func sendKey(usage: Int, down: Bool, capsLock: Bool) {
+        var msg: [String: Any] = ["type": WireMessage.key, "u": usage, "down": down, "caps": capsLock]
+        if let offset = clockOffsetMs { msg["t"] = nowMs + offset }
+        sendControl(msg)
+    }
+
+    func sendKeysUp() {
+        sendControl(["type": WireMessage.keysUp])
+    }
+
     /// Apple Pencil stroke/hover. azimuth and altitude are radians.
     /// rotation is always 0 until Apple Pencil Pro barrel roll is wired up.
     func sendPencil(phase: String, x: Double, y: Double,
@@ -1171,7 +1224,8 @@ final class StreamReceiver: ObservableObject {
             return
         }
         var header = UInt32(payload.count).bigEndian
-        var frame = Data(bytes: &header, count: 4)
+        var frame = Data(capacity: 4 + payload.count)
+        withUnsafeBytes(of: &header) { frame.append(contentsOf: $0) }
         frame.append(payload)
         conn.send(content: frame, completion: .contentProcessed { error in
             if let error { Log.info("control send error: \(error)") }
@@ -1207,107 +1261,340 @@ final class StreamReceiver: ObservableObject {
     }
 
     private func drainFrames() {
-        // Cursor-based drain so we only compact the buffer once per batch.
-        var cursor = buffer.startIndex
-        while buffer.distance(from: cursor, to: buffer.endIndex) >= 4 {
-            let len = buffer[cursor..<buffer.index(cursor, offsetBy: 4)]
-                .withUnsafeBytes { Int(UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self))) }
-            guard buffer.distance(from: cursor, to: buffer.endIndex) >= 4 + len else { break }
-            let start = buffer.index(cursor, offsetBy: 4)
-            let end = buffer.index(start, offsetBy: len)
-            handleAnnexB(Data(buffer[start..<end]))
-            cursor = end
+        // Cursor-based zero-copy drain: read directly out of `buffer` and only
+        // compact when emptied or once consumed headroom grows large.
+        let totalCount = buffer.count
+        var cursor = bufferOffset
+        buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            while totalCount - cursor >= 4 {
+                let len = Int(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)))
+                guard totalCount - cursor >= 4 + len else { break }
+                let start = cursor + 4
+                let frame = UnsafeBufferPointer(start: base + start, count: len)
+                handleAnnexB(frame)
+                cursor = start + len
+            }
         }
-        buffer.removeSubrange(buffer.startIndex..<cursor)
+        if cursor == totalCount {
+            buffer.removeAll(keepingCapacity: true)
+            bufferOffset = 0
+        } else {
+            bufferOffset = cursor
+            if bufferOffset >= 65_536 && bufferOffset * 2 >= totalCount {
+                buffer.removeFirst(bufferOffset)
+                bufferOffset = 0
+            }
+        }
     }
 
     // MARK: - Annex B -> CMSampleBuffer
 
-    private func handleAnnexB(_ data: Data) {
+    /// SIMD16 zero-pair search for `00 00 00 01`: `(a | b).min() != 0` skips
+    /// 16 bytes at a time whenever no adjacent `00 00` exists (~99.97% of
+    /// emulation-prevented H.264/HEVC video chunks).
+    private static func findStartCode(_ base: UnsafePointer<UInt8>, count: Int, from start: Int) -> Int? {
+        var i = start
+        let limit = count - 4
+        let simdEnd = count - 18
+        while i <= simdEnd {
+            let a = UnsafeRawPointer(base + i).loadUnaligned(as: SIMD16<UInt8>.self)
+            let b = UnsafeRawPointer(base + i + 1).loadUnaligned(as: SIMD16<UInt8>.self)
+            if (a | b).min() != 0 {
+                i += 16
+                continue
+            }
+            let chunkEnd = min(i + 15, limit)
+            var j = i
+            while j <= chunkEnd {
+                if base[j] == 0 && base[j + 1] == 0 && base[j + 2] == 0 && base[j + 3] == 1 {
+                    return j
+                }
+                j += 1
+            }
+            i += 16
+        }
+        while i <= limit {
+            if base[i] == 0 && base[i + 1] == 0 && base[i + 2] == 0 && base[i + 3] == 1 {
+                return i
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func bytesEqual(_ data: Data?, to ptr: UnsafePointer<UInt8>, count: Int) -> Bool {
+        guard let data, data.count == count else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let existing = raw.baseAddress else { return count == 0 }
+            return memcmp(existing, ptr, count) == 0
+        }
+    }
+
+    /// Zero-allocation fast path for `{"cap":<num>,"snd":<num>}` telemetry prefixes.
+    /// Returns nil to fall back to JSONSerialization on any unexpected syntax.
+    private static func parseFastTelemetry(_ base: UnsafePointer<UInt8>, count: Int) -> (cap: Double?, snd: Double?)? {
+        guard count >= 2, base[0] == UInt8(ascii: "{"), base[count - 1] == UInt8(ascii: "}") else {
+            return nil
+        }
+        var cap: Double?
+        var snd: Double?
+        var i = 1
+        let end = count - 1
+        while i < end {
+            while i < end && (base[i] == UInt8(ascii: " ") || base[i] == UInt8(ascii: ",")) { i += 1 }
+            if i >= end { break }
+            guard base[i] == UInt8(ascii: "\"") else { return nil }
+            i += 1
+            let keyStart = i
+            while i < end && base[i] != UInt8(ascii: "\"") { i += 1 }
+            guard i < end else { return nil }
+            let keyLen = i - keyStart
+            i += 1 // closing '"'
+            while i < end && base[i] == UInt8(ascii: " ") { i += 1 }
+            guard i < end && base[i] == UInt8(ascii: ":") else { return nil }
+            i += 1
+            while i < end && base[i] == UInt8(ascii: " ") { i += 1 }
+            guard let (val, next) = parseASCIIFiniteDouble(base, from: i, end: end) else { return nil }
+            i = next
+            if keyLen == 3 {
+                if base[keyStart] == UInt8(ascii: "c"),
+                   base[keyStart + 1] == UInt8(ascii: "a"),
+                   base[keyStart + 2] == UInt8(ascii: "p") {
+                    cap = val
+                } else if base[keyStart] == UInt8(ascii: "s"),
+                          base[keyStart + 1] == UInt8(ascii: "n"),
+                          base[keyStart + 2] == UInt8(ascii: "d") {
+                    snd = val
+                }
+            }
+        }
+        return (cap, snd)
+    }
+
+    /// Zero-allocation fast path for `{"type":"cursor","x":...,"y":...,"v":1,"s":123}`.
+    private static func parseFastCursorDatagram(_ data: Data) -> (seq: UInt64?, x: Double, y: Double, visible: Bool)? {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let count = raw.count
+            guard count >= 2, base[0] == UInt8(ascii: "{"), base[count - 1] == UInt8(ascii: "}") else {
+                return nil
+            }
+            var isCursor = false
+            var seq: UInt64?
+            var x = 0.0
+            var y = 0.0
+            var visible = false
+            var i = 1
+            let end = count - 1
+            while i < end {
+                while i < end && (base[i] == UInt8(ascii: " ") || base[i] == UInt8(ascii: ",")) { i += 1 }
+                if i >= end { break }
+                guard base[i] == UInt8(ascii: "\"") else { return nil }
+                i += 1
+                let keyStart = i
+                while i < end && base[i] != UInt8(ascii: "\"") { i += 1 }
+                guard i < end else { return nil }
+                let keyLen = i - keyStart
+                i += 1
+                while i < end && base[i] == UInt8(ascii: " ") { i += 1 }
+                guard i < end && base[i] == UInt8(ascii: ":") else { return nil }
+                i += 1
+                while i < end && base[i] == UInt8(ascii: " ") { i += 1 }
+                if keyLen == 4 && memcmp(base + keyStart, "type", 4) == 0 {
+                    guard i + 8 <= end && memcmp(base + i, "\"cursor\"", 8) == 0 else { return nil }
+                    isCursor = true
+                    i += 8
+                } else if keyLen == 1 {
+                    let k = base[keyStart]
+                    if k == UInt8(ascii: "s") {
+                        guard let (u, next) = parseASCIIUInt64(base, from: i, end: end) else { return nil }
+                        seq = u
+                        i = next
+                    } else if k == UInt8(ascii: "v") {
+                        guard let (u, next) = parseASCIIUInt64(base, from: i, end: end) else { return nil }
+                        visible = (u == 1)
+                        i = next
+                    } else if k == UInt8(ascii: "x") {
+                        guard let (d, next) = parseASCIIFiniteDouble(base, from: i, end: end) else { return nil }
+                        x = d
+                        i = next
+                    } else if k == UInt8(ascii: "y") {
+                        guard let (d, next) = parseASCIIFiniteDouble(base, from: i, end: end) else { return nil }
+                        y = d
+                        i = next
+                    } else {
+                        return nil
+                    }
+                } else {
+                    return nil
+                }
+            }
+            return isCursor ? (seq, x, y, visible) : nil
+        }
+    }
+
+    private static func parseASCIIUInt64(_ base: UnsafePointer<UInt8>, from start: Int, end: Int) -> (UInt64, Int)? {
+        var i = start
+        guard i < end else { return nil }
+        var value: UInt64 = 0
+        var digits = 0
+        while i < end {
+            let c = base[i]
+            guard c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9") else { break }
+            let digit = UInt64(c - UInt8(ascii: "0"))
+            let (mul, o1) = value.multipliedReportingOverflow(by: 10)
+            let (sum, o2) = mul.addingReportingOverflow(digit)
+            guard !o1 && !o2 else { return nil }
+            value = sum
+            digits += 1
+            i += 1
+        }
+        guard digits > 0 else { return nil }
+        if i < end && (base[i] == UInt8(ascii: ".") || base[i] == UInt8(ascii: "e") || base[i] == UInt8(ascii: "E")) {
+            return nil // let JSONSerialization handle float-formatted integers
+        }
+        return (value, i)
+    }
+
+    private static func parseASCIIFiniteDouble(_ base: UnsafePointer<UInt8>, from start: Int, end: Int) -> (Double, Int)? {
+        var i = start
+        guard i < end else { return nil }
+        var neg = false
+        if base[i] == UInt8(ascii: "-") {
+            neg = true
+            i += 1
+        }
+        var intPart: UInt64 = 0
+        var digits = 0
+        while i < end {
+            let c = base[i]
+            guard c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9") else { break }
+            if digits >= 18 { return nil } // fall back for very long mantissas
+            intPart = intPart * 10 + UInt64(c - UInt8(ascii: "0"))
+            digits += 1
+            i += 1
+        }
+        guard digits > 0 else { return nil }
+        var val = Double(intPart)
+        if i < end && base[i] == UInt8(ascii: ".") {
+            i += 1
+            var scale = 0.1
+            var fracDigits = 0
+            while i < end {
+                let c = base[i]
+                guard c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9") else { break }
+                if fracDigits < 15 {
+                    val += Double(c - UInt8(ascii: "0")) * scale
+                    scale *= 0.1
+                }
+                fracDigits += 1
+                i += 1
+            }
+            guard fracDigits > 0 else { return nil }
+        }
+        if i < end && (base[i] == UInt8(ascii: "e") || base[i] == UInt8(ascii: "E")) {
+            return nil // scientific notation: fall back to JSONSerialization
+        }
+        return (neg ? -val : val, i)
+    }
+
+    private func handleAnnexB(_ frame: UnsafeBufferPointer<UInt8>) {
+        guard let base = frame.baseAddress, frame.count > 0 else { return }
         // Pure JSON payload = control message (pong, cursor sprite etc.).
         // Video frames also begin with '{' (telemetry prefix) but always
         // contain start codes — the null bytes make them unambiguous even
         // against multi-KB JSON (cursor sprites are base64, NUL-free).
-        if data.count < 32_768, data.first == UInt8(ascii: "{"), !data.contains(0x00) {
-            handleVideoChannelJSON(data)
+        if frame.count < 32_768, base[0] == UInt8(ascii: "{"), memchr(base, 0, frame.count) == nil {
+            handleVideoChannelJSON(Data(bytes: base, count: frame.count))
             return
         }
 
         // Split on 4-byte start codes (our sender only emits 00 00 00 01).
         // Bytes before the FIRST start code are the telemetry prefix
         // ({"cap":…,"snd":…} stamped by the Mac).
-        var nalus: [Data] = []
-        var metaPrefix: Data?
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var naluStart: Int? = nil
-            var firstSC: Int? = nil
-            var i = 0
-            while i + 4 <= bytes.count {
-                if bytes[i] == 0, bytes[i+1] == 0, bytes[i+2] == 0, bytes[i+3] == 1 {
-                    if firstSC == nil { firstSC = i }
-                    if let s = naluStart, s < i { nalus.append(Data(bytes[s..<i])) }
-                    naluStart = i + 4
-                    i += 4
-                } else {
-                    i += 1
-                }
-            }
-            if let s = naluStart, s < bytes.count { nalus.append(Data(bytes[s...])) }
-            if let f = firstSC, f > 0 { metaPrefix = Data(bytes[0..<f]) }
-        }
+        guard let firstSC = Self.findStartCode(base, count: frame.count, from: 0) else { return }
 
         var captureMs: Double?
         var sendMs: Double?
-        if let metaPrefix,
-           let meta = try? JSONSerialization.jsonObject(with: metaPrefix) as? [String: Any] {
-            captureMs = meta["cap"] as? Double
-            sendMs = meta["snd"] as? Double
-        }
-
-        var vclNALUs: [Data] = []
-        for nalu in nalus {
-            guard let first = nalu.first else { continue }
-            if streamCodec == "hevc" {
-                guard nalu.count >= 2 else { continue }
-                switch (first >> 1) & 0x3F {
-                case 32:  // VPS
-                    if vps != nalu { vps = nalu; formatDesc = nil }
-                case 33:  // SPS
-                    if sps != nalu { sps = nalu; formatDesc = nil }
-                case 34:  // PPS
-                    if pps != nalu { pps = nalu; formatDesc = nil }
-                case 0...31: vclNALUs.append(nalu)
-                default: break  // AUD, SEI, and other non-picture NALUs
-                }
-            } else {
-                switch first & 0x1F {
-                case 7:                                  // SPS (stream may change
-                    if sps != nalu {                     //  size on rotation)
-                        sps = nalu
-                        formatDesc = nil
-                    }
-                case 8:                                  // PPS
-                    if pps != nalu {
-                        pps = nalu
-                        formatDesc = nil
-                    }
-                case 6: break                            // SEI — skip
-                default: vclNALUs.append(nalu)           // slice data
-                }
+        if firstSC > 0 {
+            if let fast = Self.parseFastTelemetry(base, count: firstSC) {
+                captureMs = fast.cap
+                sendMs = fast.snd
+            } else if let meta = try? JSONSerialization.jsonObject(
+                with: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base),
+                           count: firstSC, deallocator: .none)) as? [String: Any] {
+                captureMs = meta["cap"] as? Double
+                sendMs = meta["snd"] as? Double
             }
         }
-        if formatDesc == nil, let sps, let pps, streamCodec != "hevc" || vps != nil {
+
+        vclRanges.removeAll(keepingCapacity: true)
+        let isHEVC = (streamCodec == "hevc")
+        var naluStart = firstSC + 4
+        while naluStart < frame.count {
+            let nextSC = Self.findStartCode(base, count: frame.count, from: naluStart)
+            let naluEnd = nextSC ?? frame.count
+            let naluLen = naluEnd - naluStart
+            if naluLen > 0 {
+                let first = base[naluStart]
+                if isHEVC {
+                    if naluLen >= 2 {
+                        switch (first >> 1) & 0x3F {
+                        case 32:  // VPS
+                            if !Self.bytesEqual(vps, to: base + naluStart, count: naluLen) {
+                                vps = Data(bytes: base + naluStart, count: naluLen)
+                                formatDesc = nil
+                            }
+                        case 33:  // SPS
+                            if !Self.bytesEqual(sps, to: base + naluStart, count: naluLen) {
+                                sps = Data(bytes: base + naluStart, count: naluLen)
+                                formatDesc = nil
+                            }
+                        case 34:  // PPS
+                            if !Self.bytesEqual(pps, to: base + naluStart, count: naluLen) {
+                                pps = Data(bytes: base + naluStart, count: naluLen)
+                                formatDesc = nil
+                            }
+                        case 0...31:
+                            vclRanges.append((naluStart, naluLen))
+                        default:
+                            break  // AUD, SEI, and other non-picture NALUs
+                        }
+                    }
+                } else {
+                    switch first & 0x1F {
+                    case 7:                                  // SPS (stream may change
+                        if !Self.bytesEqual(sps, to: base + naluStart, count: naluLen) {
+                            sps = Data(bytes: base + naluStart, count: naluLen)
+                            formatDesc = nil
+                        }
+                    case 8:                                  // PPS
+                        if !Self.bytesEqual(pps, to: base + naluStart, count: naluLen) {
+                            pps = Data(bytes: base + naluStart, count: naluLen)
+                            formatDesc = nil
+                        }
+                    case 6: break                            // SEI — skip
+                    default: vclRanges.append((naluStart, naluLen))  // slice data
+                    }
+                }
+            }
+            guard let nextSC else { break }
+            naluStart = nextSC + 4
+        }
+
+        if formatDesc == nil, let sps, let pps, !isHEVC || vps != nil {
             displayLayer.flushAndRemoveImage()   // drop the previous format's last image
-            if streamCodec == "hevc", let vps {
+            if isHEVC, let vps {
                 buildHEVCFormatDescription(vps: vps, sps: sps, pps: pps)
             } else if streamCodec == "h264" {
                 buildFormatDescription(sps: sps, pps: pps)
             }
         }
-        guard !vclNALUs.isEmpty else { return }
-        // All slices of one wire frame go into ONE sample buffer.
-        enqueueFrame(vclNALUs, captureMs: captureMs, sendMs: sendMs)
+        guard !vclRanges.isEmpty else { return }
+        // All slices of one wire frame go into ONE sample buffer, copied directly
+        // from the receive buffer into the CMBlockBuffer (single allocation/copy).
+        enqueueFrame(base: base, ranges: vclRanges, captureMs: captureMs, sendMs: sendMs)
     }
 
     private func buildFormatDescription(sps: Data, pps: Data) {
@@ -1380,42 +1667,50 @@ final class StreamReceiver: ObservableObject {
         }
     }
 
-    private func enqueueFrame(_ nalus: [Data], captureMs: Double? = nil, sendMs: Double? = nil) {
+    private func enqueueFrame(base: UnsafePointer<UInt8>,
+                              ranges: [(offset: Int, length: Int)],
+                              captureMs: Double? = nil, sendMs: Double? = nil) {
         guard let formatDesc else { return }
         // Backgrounded linger: hardware decode is off-limits there, so drop
         // frames at the door instead of feeding a failing display layer at
         // frame rate. setRenderingPaused(false) re-syncs with a keyframe.
         if renderingPaused { return }
 
-        // Build one AVCC buffer: each NALU prefixed with 4-byte big-endian length.
-        var avcc = Data(capacity: nalus.reduce(0) { $0 + $1.count + 4 })
-        for nalu in nalus {
-            var len = UInt32(nalu.count).bigEndian
-            avcc.append(Data(bytes: &len, count: 4))
-            avcc.append(nalu)
-        }
-
-        // Allocate a block buffer that OWNS its memory and copy the bytes in —
-        // referencing a transient Swift buffer here is a use-after-free.
+        // Allocate one owned CMBlockBuffer and write length-prefixed AVCC NALUs
+        // directly from the receive buffer (zero intermediate Data allocations).
+        var totalLength = 0
+        for range in ranges { totalLength += 4 + range.length }
         var blockBuffer: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
                 allocator: kCFAllocatorDefault,
                 memoryBlock: nil,                   // let CoreMedia allocate
-                blockLength: avcc.count,
+                blockLength: totalLength,
                 blockAllocator: kCFAllocatorDefault,
                 customBlockSource: nil, offsetToData: 0,
-                dataLength: avcc.count, flags: 0,
+                dataLength: totalLength, flags: 0,
                 blockBufferOut: &blockBuffer) == noErr,
-              let blockBuffer else { return }
-        let copyStatus = avcc.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(
-                with: raw.baseAddress!, blockBuffer: blockBuffer,
-                offsetIntoDestination: 0, dataLength: avcc.count)
+              let blockBuffer,
+              CMBlockBufferAssureBlockMemory(blockBuffer) == noErr else { return }
+        var destPtr: UnsafeMutablePointer<Int8>?
+        var destLen = 0
+        guard CMBlockBufferGetDataPointer(
+                blockBuffer, atOffset: 0,
+                lengthAtOffsetOut: &destLen, totalLengthOut: nil,
+                dataPointerOut: &destPtr) == noErr,
+              let destPtr, destLen >= totalLength else { return }
+
+        let dst = UnsafeMutableRawPointer(destPtr)
+        var writeOffset = 0
+        for range in ranges {
+            var lenBE = UInt32(range.length).bigEndian
+            memcpy(dst + writeOffset, &lenBE, 4)
+            writeOffset += 4
+            memcpy(dst + writeOffset, base + range.offset, range.length)
+            writeOffset += range.length
         }
-        guard copyStatus == noErr else { return }
 
         var sample: CMSampleBuffer?
-        var sizeArr = [avcc.count]
+        var sizeArr = [totalLength]
         CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: blockBuffer,
@@ -1495,14 +1790,17 @@ final class StreamReceiver: ObservableObject {
             stats.cursorPerSec = Int(Double(cursorUpdatesThisWindow) / elapsed)
             stats.cursorLost = cursorLostThisWindow
             stats.decodeFlushes = decodeFlushes
-            stats.e2eP50 = percentile(e2eWindow, 0.5)
-            stats.e2eP95 = percentile(e2eWindow, 0.95)
+            let sortedIntervals = frameIntervals.sorted()
+            let sortedE2E = e2eWindow.sorted()
+            let sortedPhoton = photonWindow.sorted()
+            stats.e2eP50 = percentileSorted(sortedE2E, 0.5)
+            stats.e2eP95 = percentileSorted(sortedE2E, 0.95)
             stats.encodeP50 = percentile(encodeWindow, 0.5)
             stats.rttMs = lastRttMs
             stats.e2eSamples = e2eRing
             stats.transport = transport
             stats.codec = streamCodec == "hevc" ? "HEVC" : "H.264"
-            let medianInterval = percentile(frameIntervals, 0.5)
+            let medianInterval = percentileSorted(sortedIntervals, 0.5)
             stats.hitches = frameIntervals.filter { $0 > medianInterval * 1.5 }.count
             stats.macDrops = macDrops
             stats.macEncDrops = macEncDrops
@@ -1512,8 +1810,8 @@ final class StreamReceiver: ObservableObject {
             stats.inputP95 = macInputP95
             stats.capFps = macCapFps
             stats.decodeP50 = percentile(decodeWindow, 0.5)
-            stats.photonP50 = percentile(photonWindow, 0.5)
-            stats.photonP95 = percentile(photonWindow, 0.95)
+            stats.photonP50 = percentileSorted(sortedPhoton, 0.5)
+            stats.photonP95 = percentileSorted(sortedPhoton, 0.95)
             framesThisWindow = 0
             bytesThisWindow = 0
             stallsThisWindow = 0
@@ -1547,8 +1845,8 @@ final class StreamReceiver: ObservableObject {
                     // Frame pacing over the last ~120 frames: a "hitch" is a gap
                     // over 1.5x the median, i.e. at least one frame missing from
                     // an otherwise steady cadence (what reads as stutter).
-                    "int50": percentile(frameIntervals, 0.5).rounded(),
-                    "int95": percentile(frameIntervals, 0.95).rounded(),
+                    "int50": medianInterval.rounded(),
+                    "int95": percentileSorted(sortedIntervals, 0.95).rounded(),
                     "hitch": stats.hitches,
                     "codec": stats.codec,
                 ])
@@ -1636,7 +1934,11 @@ final class StreamReceiver: ObservableObject {
 
     private func percentile(_ values: [Double], _ p: Double) -> Double {
         guard !values.isEmpty else { return 0 }
-        let sorted = values.sorted()
+        return percentileSorted(values.sorted(), p)
+    }
+
+    private func percentileSorted(_ sorted: [Double], _ p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
         let idx = min(sorted.count - 1, Int(Double(sorted.count) * p))
         return sorted[idx]
     }
@@ -1653,6 +1955,7 @@ final class StreamReceiver: ObservableObject {
             self.connected = value
             if !value {
                 self.macProtocolVersion = WireProtocol.assumedWhenAbsent
+                self.macAcceptsKeys = false
             }
         }
         if !value { setStatus("Ready to connect") }

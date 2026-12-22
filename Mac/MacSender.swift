@@ -184,6 +184,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastHello: PhoneInfo?
     private var helloContinuation: CheckedContinuation<PhoneInfo, Error>?
     private var inputInjector: InputInjector?
+    private let keyInjector = KeyInjector()
 
     // Liveness: both sides ping every 2s; if nothing arrives for 5s the link
     // is half-open (e.g. usbmuxd accepted but the device is gone) — reconnect.
@@ -375,6 +376,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Debounced replay after encoder/send backpressure drops a frame.
     /// At most one timer is active; each new drop resets the 30ms deadline.
     private var dropReplayTimer: DispatchSourceTimer?
+    /// The pending replay waits for the encoder or socket, not for frame pacing.
+    private var replayAwaitsPipeline = false
     #if DEBUG
     /// Settle refinement (#322 step 2, Debug-only experiment): once capture has been
     /// quiet for `refineIdleMs`, re-encode `lastPixelBuffer` for
@@ -1437,6 +1440,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() {
         stopped = true
         portal.stop()
+        keyInjector.releaseAll()
         invalidateCapturePipeline(discardingLastFrame: true)
         stopCursorPositionEcho()
         cursorImageTimer?.cancel()
@@ -1749,6 +1753,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lastCursorSent = (-1, -1, false)
             self.cursorSessionGeneration = readyGeneration
         }
+        keyInjector.releaseAll()   // whatever the previous connection still held
         everConnected = true
         awaitingWake = false
         consecutiveRefusals = 0
@@ -2204,6 +2209,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         connectionReady = false
+        keyInjector.releaseAll()
         // Whatever this session rode is gone; deciding to redial means it is
         // an ordinary reconnecting session now. A stale direct-link flag here
         // would let the first dial hiccup end the session via linkDied.
@@ -2349,12 +2355,29 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             if !lastCursorSent.visible
                 || abs(x - lastCursorSent.x) > 0.0004 || abs(y - lastCursorSent.y) > 0.0004 {
                 lastCursorSent = (x, y, true)
-                sendCursor(String(format: "\"x\":%.4f,\"y\":%.4f,\"v\":1", x, y))
+                sendCursor(Self.cursorVisibleFields(x: x, y: y))
             }
         } else if lastCursorSent.visible {
             lastCursorSent.visible = false
             sendCursor("\"v\":0")
         }
+    }
+
+    /// Formats `"x":%.4f,"y":%.4f,"v":1` without NSString printf bridging (120Hz hot path).
+    private static func cursorVisibleFields(x: Double, y: Double) -> String {
+        func fmt4(_ v: Double) -> String {
+            let scaled = Int((v * 10_000.0).rounded())
+            let neg = scaled < 0
+            let absVal = neg ? -scaled : scaled
+            let whole = absVal / 10_000
+            let frac = absVal % 10_000
+            let d0 = frac / 1000
+            let d1 = (frac / 100) % 10
+            let d2 = (frac / 10) % 10
+            let d3 = frac % 10
+            return "\(neg ? "-" : "")\(whole).\(d0)\(d1)\(d2)\(d3)"
+        }
+        return "\"x\":\(fmt4(x)),\"y\":\(fmt4(y)),\"v\":1"
     }
 
     /// Cursor position: UDP side channel while it is up, TCP otherwise. The
@@ -2445,8 +2468,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.cursorQueue.async { [weak self] in
                     guard let self else { return }
                     if self.lastCursorSent.visible {
-                        self.sendCursor(String(format: "\"x\":%.4f,\"y\":%.4f,\"v\":1",
-                                              self.lastCursorSent.x, self.lastCursorSent.y))
+                        self.sendCursor(Self.cursorVisibleFields(
+                            x: self.lastCursorSent.x, y: self.lastCursorSent.y))
                     } else {
                         self.sendCursor("\"v\":0")
                     }
@@ -2689,6 +2712,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                let y = obj["y"] as? Double {
                 inputInjector?.handleProximity(entering: entering, x: x, y: y)
             }
+        case WireMessage.key:
+            if let usage = obj["u"] as? Int, let down = obj["down"] as? Bool {
+                keyInjector.handle(usage: usage, down: down, capsLock: obj["caps"] as? Bool ?? false)
+                if let t = obj["t"] as? Double {
+                    let delta = Date().timeIntervalSince1970 * 1000 - t
+                    if delta > -50, delta < 1000 {
+                        inputLatencies.append(max(delta, 0))
+                        if inputLatencies.count > 240 { inputLatencies.removeFirst(120) }
+                    }
+                }
+            }
+        case WireMessage.keysUp:
+            keyInjector.releaseAll()
         case "kf":
             // The phone's decoder lost sync (e.g. it attached mid-GOP and
             // periodic keyframes are off) — force an IDR on the next frame.
@@ -2823,8 +2859,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // No receiver, or a pipeline stage is backed up: skip this frame.
         guard connectionReady else { return }
-        if shouldDropFrame(reason: "pending_encode") { return }  // encoder busy
-        if shouldDropFrame(reason: "pending_sends") { return }   // TCP send queue full
+        if shouldDropBackedUpFrame() { return }
 
         encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), generation: generation)
     }
@@ -2883,6 +2918,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.dropReplayTimer = nil
+            self.replayAwaitsPipeline = false
             self.replayLastFrameAfterDrop()
         }
         timer.resume()
@@ -2892,6 +2928,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func cancelDropReplayTimer() {
         dropReplayTimer?.cancel()
         dropReplayTimer = nil
+        replayAwaitsPipeline = false
     }
 
     #if DEBUG
@@ -2956,33 +2993,24 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                generation: captureGenerationNow)
     }
 
-    /// Drop when encode or send pipeline is busy.
+    /// Drop when encode or send pipeline is busy (checked under a single lock).
     /// Pre-encode drops are invisible to the decoder — the H.264 reference
     /// chain stays intact, so the next frame can be a normal P-frame (n → n+2).
     /// Do NOT force keyframes here; that causes IDR pulsing / blockiness.
-    private func shouldDropFrame(reason: String) -> Bool {
+    private func shouldDropBackedUpFrame() -> Bool {
         pipelineLock.lock()
-        let drop: Bool
-        switch reason {
-        case "pending_encode":
-            drop = encoderIsBusy
-        case "pending_sends":
-            drop = pendingSends >= maxPendingSends
-        default:
-            drop = false
-        }
+        let encBusy = encoderIsBusy
+        let netBusy = !encBusy && pendingSends >= maxPendingSends
         pipelineLock.unlock()
-        guard drop else { return false }
+        guard encBusy || netBusy else { return false }
         scheduleDropReplayTimer()
-        switch reason {
-        case "pending_encode":
+        replayAwaitsPipeline = true
+        if encBusy {
             dropsEncThisWindow += 1
             dropsEncTotal += 1
-        case "pending_sends":
+        } else {
             dropsNetThisWindow += 1
             dropsNetTotal += 1
-        default:
-            break
         }
         return true
     }
@@ -3019,9 +3047,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.noteFrameDelivered()
             let capturedAtMs = Int64(frame.submittedAt.timeIntervalSince1970 * 1000)
             let sndMs = Int64(frame.emittedAt.timeIntervalSince1970 * 1000)
-            var framed = Data("{\"cap\":\(capturedAtMs),\"snd\":\(sndMs)}".utf8)
-            framed.append(frame.data)
-            self.sendFramedOnQueue(framed)
+            self.sendVideoFrameOnQueue(capturedAtMs: capturedAtMs, sndMs: sndMs, annexB: frame.data)
+            // The encoder just freed up. If a newer picture was dropped while
+            // it was busy (a typed letter), send that now, not a tick later.
+            if self.replayAwaitsPipeline, !self.isPipelineBackedUp() {
+                self.cancelDropReplayTimer()
+                self.replayLastFrameAfterDrop()
+            }
         }
         switch submission {
         case .submitted:
@@ -3103,8 +3135,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Identify ourselves to the receiver: our protocol version and the oldest
     /// receiver version we still support.
     private func sendWelcome() {
-        sendJSONFrame("{\"type\":\"\(WireMessage.welcome)\",\"pv\":\(WireProtocol.version),\"min\":\(WireProtocol.minSupportedPeer)}")
+        sendJSONFrame("{\"type\":\"\(WireMessage.welcome)\",\"pv\":\(WireProtocol.version),\"min\":\(WireProtocol.minSupportedPeer),\"keys\":true}")
     }
+
 
     /// Announce the operating point before video. Legacy receivers ignore the
     /// unknown control type and continue decoding the unchanged H.264 stream.
@@ -3154,42 +3187,54 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Send on a connection whose `.ready` callback is currently being
     /// handled, before `connectionReady` opens the video path.
     private func sendJSONFrame(_ json: String, on connection: NWConnection) {
-        let payload = Data(json.utf8)
-        var header = UInt32(payload.count).bigEndian
-        var frame = Data(bytes: &header, count: 4)
-        frame.append(payload)
+        let utf8 = json.utf8
+        var frame = Data(capacity: 4 + utf8.count)
+        var header = UInt32(utf8.count).bigEndian
+        withUnsafeBytes(of: &header) { frame.append(contentsOf: $0) }
+        frame.append(contentsOf: utf8)
         connection.send(content: frame, completion: .contentProcessed { _ in })
     }
 
-    private func sendFramedOnQueue(_ payload: Data) {
+    /// Sends `[4-byte length][telemetry JSON][annexB]` using `NWConnection.batch`
+    /// so the encoded video payload is transmitted without copying it into a
+    /// new buffer alongside the framing header and telemetry prefix.
+    private func sendVideoFrameOnQueue(capturedAtMs: Int64, sndMs: Int64, annexB: Data) {
         guard let connection, connectionReady else { return }
         guard peerAcceptsActiveCodec else {
             needsKeyframe = true   // the frame after the confirming hello must be an IDR
             return
         }
-        var header = UInt32(payload.count).bigEndian
-        var frame = Data(bytes: &header, count: 4)
-        frame.append(payload)
+        let telemetry = "{\"cap\":\(capturedAtMs),\"snd\":\(sndMs)}"
+        let telemetryUTF8 = telemetry.utf8
+        let payloadLen = telemetryUTF8.count + annexB.count
+        var prefix = Data(capacity: 4 + telemetryUTF8.count)
+        var header = UInt32(payloadLen).bigEndian
+        withUnsafeBytes(of: &header) { prefix.append(contentsOf: $0) }
+        prefix.append(contentsOf: telemetryUTF8)
+        let wireBytes = 4 + payloadLen
         pendingSends += 1
-        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
-            guard let self else { return }
-            self.pendingSends -= 1
-            if let error {
-                Log.info("send error: \(error)")
-                return
-            }
-            self.framesSent += 1
-            self.bytesSent += frame.count
-            // Report stats roughly once a second.
-            let elapsed = Date().timeIntervalSince(self.statsWindowStart)
-            if elapsed >= 1.0 {
-                let mbps = Double(self.bytesSent) * 8 / elapsed / 1_000_000
-                let frames = self.framesSent
-                self.bytesSent = 0
-                self.statsWindowStart = Date()
-                Task { @MainActor in self.onStats?(frames, mbps) }
-            }
-        })
+        connection.batch {
+            connection.send(content: prefix, completion: .idempotent)
+            connection.send(content: annexB, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.pendingSends -= 1
+                if let error {
+                    Log.info("send error: \(error)")
+                    return
+                }
+                self.framesSent += 1
+                self.bytesSent += wireBytes
+                // Report stats roughly once a second.
+                let elapsed = Date().timeIntervalSince(self.statsWindowStart)
+                if elapsed >= 1.0 {
+                    let mbps = Double(self.bytesSent) * 8 / elapsed / 1_000_000
+                    let frames = self.framesSent
+                    self.bytesSent = 0
+                    self.statsWindowStart = Date()
+                    Task { @MainActor in self.onStats?(frames, mbps) }
+                }
+            })
+        }
     }
 
     // MARK: - Helpers

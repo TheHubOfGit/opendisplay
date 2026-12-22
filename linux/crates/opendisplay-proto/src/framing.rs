@@ -38,6 +38,7 @@ pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
 #[derive(Debug)]
 pub struct Deframer {
     buf: Vec<u8>,
+    head: usize,
     max_payload: usize,
     poisoned: Option<FramingError>,
 }
@@ -46,6 +47,7 @@ impl Deframer {
     pub fn new(max_payload: usize) -> Self {
         Self {
             buf: Vec::new(),
+            head: 0,
             max_payload,
             poisoned: None,
         }
@@ -62,18 +64,39 @@ impl Deframer {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.head > 0 {
+            if self.head == self.buf.len() {
+                self.buf.clear();
+                self.head = 0;
+            } else if self.buf.capacity() - self.buf.len() < bytes.len() {
+                self.compact();
+            }
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// Bytes buffered but not yet returned as a frame.
     pub fn pending(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.head
     }
 
     /// Drop everything buffered (new connection, new session).
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.head = 0;
         self.poisoned = None;
+    }
+
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        let remaining = self.buf.len() - self.head;
+        if remaining > 0 {
+            self.buf.copy_within(self.head.., 0);
+        }
+        self.buf.truncate(remaining);
+        self.head = 0;
     }
 
     /// The next complete frame, if one is buffered.
@@ -81,10 +104,14 @@ impl Deframer {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
         }
-        if self.buf.len() < 4 {
+        let avail = self.buf.len() - self.head;
+        if avail < 4 {
             return Ok(None);
         }
-        let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let h = self.head;
+        let len =
+            u32::from_be_bytes([self.buf[h], self.buf[h + 1], self.buf[h + 2], self.buf[h + 3]])
+                as usize;
         let err = if len == 0 {
             Some(FramingError::ZeroLength)
         } else if len > self.max_payload {
@@ -99,11 +126,17 @@ impl Deframer {
             self.poisoned = Some(e.clone());
             return Err(e);
         }
-        if self.buf.len() < 4 + len {
+        if avail < 4 + len {
             return Ok(None);
         }
-        let payload = self.buf[4..4 + len].to_vec();
-        self.buf.drain(..4 + len);
+        let payload = self.buf[h + 4..h + 4 + len].to_vec();
+        self.head = h + 4 + len;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 65_536 && self.head * 2 >= self.buf.len() {
+            self.compact();
+        }
         Ok(Some(payload))
     }
 }
@@ -162,5 +195,27 @@ mod tests {
             d.next_frame().unwrap().unwrap().len(),
             RECEIVER_TO_SENDER_MAX
         );
+    }
+
+    #[test]
+    fn amortized_compaction_handles_many_packed_frames() {
+        let mut d = Deframer::for_receiver();
+        let mut wire = Vec::new();
+        for i in 0..200u32 {
+            let payload = vec![(i & 0xff) as u8; 1024 + (i as usize % 37)];
+            wire.extend(encode_frame(&payload));
+        }
+        // Feed in uneven chunks so head advances past the 64 KB compaction threshold.
+        let mut drained = 0usize;
+        for chunk in wire.chunks(7000) {
+            d.push(chunk);
+            while let Some(frame) = d.next_frame().unwrap() {
+                assert_eq!(frame.len(), 1024 + (drained % 37));
+                assert_eq!(frame[0], (drained & 0xff) as u8);
+                drained += 1;
+            }
+        }
+        assert_eq!(drained, 200);
+        assert_eq!(d.pending(), 0);
     }
 }

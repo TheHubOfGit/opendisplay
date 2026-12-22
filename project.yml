@@ -168,6 +168,8 @@ targets:
       - Mac/MacSender.swift
       - Mac/VirtualDisplay.swift
       - Mac/InputInjector.swift
+      - Mac/KeyInjector.swift
+      - Mac/KeepAwake.swift
       - Mac/Usbmux.swift
       - Mac/TestPatternWindow.swift
       - Mac/PortalWire.swift
@@ -185,6 +187,9 @@ targets:
       - MacReceiver/FullscreenPreference.swift
       - iOS/ReceiverPanelGeometry.swift
       - iOS/PanelRateHold.swift
+      - iOS/PointerEcho.swift
+      - iOS/ScrollGlide.swift
+      - iOS/HeldKeys.swift
     settings:
       base:
         # A hostless test bundle: the sources under test are compiled straight

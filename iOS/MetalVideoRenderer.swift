@@ -23,6 +23,12 @@ final class MetalVideoRenderer {
     private let commandQueue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private var textureCache: CVMetalTextureCache?
+    private let renderPassDescriptor: MTLRenderPassDescriptor = {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        return pass
+    }()
 
     private let renderQueue = DispatchQueue(label: "metal.render", qos: .userInteractive)
     private let lock = NSLock()
@@ -137,16 +143,14 @@ final class MetalVideoRenderer {
 
         guard let drawable = metalLayer.nextDrawable(),
               let cmd = commandQueue.makeCommandBuffer() else { return }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        guard let encoder = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        renderPassDescriptor.colorAttachments[0].texture = drawable.texture
+        guard let encoder = cmd.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { return }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(texY, index: 0)
         encoder.setFragmentTexture(texCbCr, index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
+        renderPassDescriptor.colorAttachments[0].texture = nil
 
         // CAMetalDrawable's presented handler is device-only; the Simulator
         // SDK omits it. The handler only feeds the experimental Metal path's

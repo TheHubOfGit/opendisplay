@@ -625,7 +625,7 @@ final class VideoEncoder {
 
     // MARK: - VideoToolbox NALUs -> Annex B
 
-    private static let startCode: [UInt8] = [0, 0, 0, 1]
+    private static let startCodeBigEndian: UInt32 = UInt32(1).bigEndian
 
     /// What the output handler makes of VideoToolbox's answer. Runs on the
     /// handler's thread, so the copy into Annex B stays off `outputQueue`.
@@ -645,11 +645,32 @@ final class VideoEncoder {
                 lengthAtOffsetOut: &len, totalLengthOut: &total,
                 dataPointerOut: &ptr) == noErr, let ptr else { return nil }
 
-        var out = Data(capacity: total + 128)
-        // On keyframes, prepend decoder parameter sets from the format description.
+        // Handle rare non-contiguous CMBlockBuffers safely without penalizing
+        // the common contiguous path.
+        var contiguousStorage: UnsafeMutableRawPointer?
+        let raw: UnsafeRawPointer
+        if len >= total {
+            raw = UnsafeRawPointer(ptr)
+        } else {
+            guard let copy = malloc(max(1, total)) else { return nil }
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: total, destination: copy) == noErr else {
+                free(copy)
+                return nil
+            }
+            contiguousStorage = copy
+            raw = UnsafeRawPointer(copy)
+        }
+        defer { if let contiguousStorage { free(contiguousStorage) } }
+
+        // On keyframes, gather decoder parameter sets from the format description
+        // up front so the entire Annex B frame fits in a single allocation.
+        var paramSets: [(UnsafePointer<UInt8>, Int)] = []
+        var paramBytes = 0
         if isKeyframe(sample), let fmt = CMSampleBufferGetFormatDescription(sample) {
             let hevc = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC
-            for i in 0..<(hevc ? 3 : 2) {  // HEVC: VPS/SPS/PPS; H.264: SPS/PPS
+            let count = hevc ? 3 : 2  // HEVC: VPS/SPS/PPS; H.264: SPS/PPS
+            paramSets.reserveCapacity(count)
+            for i in 0..<count {
                 var psPtr: UnsafePointer<UInt8>?
                 var psLen = 0
                 let status = hevc
@@ -663,27 +684,46 @@ final class VideoEncoder {
                         parameterSetPointerOut: &psPtr,
                         parameterSetSizeOut: &psLen,
                         parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if status == noErr,
-                   let psPtr {
-                    out.append(contentsOf: startCode)
-                    out.append(Data(bytes: psPtr, count: psLen))
+                if status == noErr, let psPtr {
+                    paramSets.append((psPtr, psLen))
+                    paramBytes += 4 + psLen
                 }
             }
         }
-        // Convert AVCC (4-byte length-prefixed NALUs) to Annex B start codes.
-        let raw = UnsafeRawPointer(ptr)
+
+        // Every AVCC NALU is [4-byte BE len][payload], and Annex B replaces that
+        // 4-byte length with a 4-byte start code, so output never exceeds paramBytes + total.
+        let maxBytes = paramBytes + total
+        guard maxBytes > 0 else { return Data() }
+        guard let dest = malloc(maxBytes) else { return nil }
+        var writeOffset = 0
+        var startCode = startCodeBigEndian
+
+        for (psPtr, psLen) in paramSets {
+            memcpy(dest + writeOffset, &startCode, 4)
+            writeOffset += 4
+            if psLen > 0 {
+                memcpy(dest + writeOffset, psPtr, psLen)
+                writeOffset += psLen
+            }
+        }
+
+        // Convert AVCC (4-byte length-prefixed NALUs) to Annex B start codes in one pass.
         var offset = 0
         while offset + 4 <= total {
-            var nalLen: UInt32 = 0
-            memcpy(&nalLen, raw + offset, 4)
-            nalLen = CFSwapInt32BigToHost(nalLen)
+            let nalLen = Int(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
             offset += 4
-            guard offset + Int(nalLen) <= total else { break }
-            out.append(contentsOf: startCode)
-            out.append(Data(bytes: raw + offset, count: Int(nalLen)))
-            offset += Int(nalLen)
+            guard nalLen >= 0, offset + nalLen <= total else { break }
+            memcpy(dest + writeOffset, &startCode, 4)
+            writeOffset += 4
+            if nalLen > 0 {
+                memcpy(dest + writeOffset, raw + offset, nalLen)
+                writeOffset += nalLen
+            }
+            offset += nalLen
         }
-        return out
+
+        return Data(bytesNoCopy: dest, count: writeOffset, deallocator: .free)
     }
 
     private static func isKeyframe(_ sample: CMSampleBuffer) -> Bool {

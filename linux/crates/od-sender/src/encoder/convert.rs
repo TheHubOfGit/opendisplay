@@ -11,6 +11,7 @@
 //! `new_context`). Bilinear is not: its chroma taps reach into the
 //! neighbouring band.
 
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use anyhow::{Result, bail};
@@ -52,8 +53,142 @@ struct Planes {
 unsafe impl Send for Planes {}
 unsafe impl Sync for Planes {}
 
+/// Per-frame job broadcast to persistent worker threads.
+#[derive(Clone, Copy)]
+struct BandJob {
+    pixels_ptr: *const u8,
+    pixels_len: usize,
+    stride: u32,
+    planes: Planes,
+}
+
+// SAFETY: `pixels_ptr..pixels_ptr+pixels_len` is read-only and stays valid for
+// the entire duration of `Converter::convert`, which blocks until every worker
+// finishes before returning.
+unsafe impl Send for BandJob {}
+
+struct PoolState {
+    epoch: u64,
+    job: Option<BandJob>,
+    done: usize,
+    shutdown: bool,
+}
+
+struct PoolSync {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+/// Persistent worker pool owning bands `1..N`, avoiding OS thread spawn/join on
+/// every frame (420 thread creations/sec at 60 fps with 8 bands).
+struct BandPool {
+    sync: Arc<PoolSync>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl BandPool {
+    fn new(rest: Vec<Band>) -> Self {
+        let sync = Arc::new(PoolSync {
+            state: Mutex::new(PoolState {
+                epoch: 0,
+                job: None,
+                done: 0,
+                shutdown: false,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let worker_count = rest.len();
+        let mut workers = Vec::with_capacity(worker_count);
+        for (idx, mut band) in rest.into_iter().enumerate() {
+            let s = sync.clone();
+            let handle = thread::Builder::new()
+                .name(format!("sws-band-{}", idx + 1))
+                .spawn(move || {
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let job = {
+                            let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.epoch == seen_epoch && !st.shutdown {
+                                st = s.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.shutdown {
+                                break;
+                            }
+                            seen_epoch = st.epoch;
+                            st.job.expect("job set when epoch advances")
+                        };
+                        // SAFETY: caller validated bounds and keeps `pixels` alive until done_cv signals.
+                        let pixels =
+                            unsafe { std::slice::from_raw_parts(job.pixels_ptr, job.pixels_len) };
+                        convert_band(&mut band, pixels, job.stride, job.planes);
+                        let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.done += 1;
+                        if st.done == worker_count {
+                            s.done_cv.notify_one();
+                        }
+                    }
+                })
+                .expect("spawn sws worker thread");
+            workers.push(handle);
+        }
+        Self { sync, workers }
+    }
+
+    fn run_with_first(
+        &self,
+        first: &mut Band,
+        pixels: &[u8],
+        stride: u32,
+        planes: Planes,
+    ) {
+        let worker_count = self.workers.len();
+        {
+            let mut st = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job = Some(BandJob {
+                pixels_ptr: pixels.as_ptr(),
+                pixels_len: pixels.len(),
+                stride,
+                planes,
+            });
+            st.done = 0;
+            st.epoch += 1;
+            self.sync.work_cv.notify_all();
+        }
+        // Calling thread processes band 0 concurrently with the worker threads.
+        convert_band(first, pixels, stride, planes);
+        let mut st = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.done < worker_count {
+            st = self
+                .sync
+                .done_cv
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        st.job = None;
+    }
+}
+
+impl Drop for BandPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.sync.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            self.sync.work_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct Converter {
-    bands: Vec<Band>,
+    first: Band,
+    pool: Option<BandPool>,
+    band_count: usize,
+    #[cfg(test)]
+    band_specs: Vec<(u32, u32)>,
     width: u32,
     height: u32,
     /// The byte order the bands convert from.
@@ -85,8 +220,18 @@ impl Converter {
             bail!("no RGB conversion to {format:?}");
         }
         let source = source_pixel(PixelFormat::Xrgb8888);
+        let mut all = make_bands(width, height, source, format, bands)?;
+        let actual_count = all.len();
+        #[cfg(test)]
+        let band_specs: Vec<(u32, u32)> = all.iter().map(|b| (b.y0, b.rows)).collect();
+        let first = all.remove(0);
+        let pool = (!all.is_empty()).then(|| BandPool::new(all));
         Ok(Self {
-            bands: make_bands(width, height, source, format, bands)?,
+            first,
+            pool,
+            band_count: actual_count,
+            #[cfg(test)]
+            band_specs,
             width,
             height,
             source,
@@ -100,7 +245,7 @@ impl Converter {
 
     #[cfg(test)]
     fn bands(&self) -> usize {
-        self.bands.len()
+        self.band_count
     }
 
     /// Convert one frame, 4 bytes per pixel in `source` order, into `dst`,
@@ -123,13 +268,20 @@ impl Converter {
         let source = source_pixel(source);
         // Rebuild only when the byte order changes.
         if source != self.source {
-            self.bands = make_bands(
+            let mut all = make_bands(
                 self.width,
                 self.height,
                 source,
                 self.format,
-                self.bands.len(),
+                self.band_count,
             )?;
+            self.band_count = all.len();
+            #[cfg(test)]
+            {
+                self.band_specs = all.iter().map(|b| (b.y0, b.rows)).collect();
+            }
+            self.first = all.remove(0);
+            self.pool = (!all.is_empty()).then(|| BandPool::new(all));
             self.source = source;
         }
         // SAFETY: plain reads of the frame's plane pointers.
@@ -144,13 +296,11 @@ impl Converter {
                 linesize: [linesize[0], linesize[1], linesize[2], linesize[3]],
             }
         };
-        let (first, rest) = self.bands.split_first_mut().expect("at least one band");
-        thread::scope(|s| {
-            for band in rest {
-                s.spawn(move || convert_band(band, pixels, stride, planes));
-            }
-            convert_band(first, pixels, stride, planes);
-        });
+        if let Some(pool) = &self.pool {
+            pool.run_with_first(&mut self.first, pixels, stride, planes);
+        } else {
+            convert_band(&mut self.first, pixels, stride, planes);
+        }
         Ok(())
     }
 }
@@ -391,11 +541,11 @@ mod tests {
     fn band_layout() {
         ff::init().unwrap();
         let c = Converter::new(4096, 2304, Pixel::YUV420P, 8).unwrap();
-        let rows: Vec<u32> = c.bands.iter().map(|b| b.rows).collect();
+        let rows: Vec<u32> = c.band_specs.iter().map(|&(_, rows)| rows).collect();
         assert_eq!(rows, vec![288; 8]);
         let c = Converter::new(2556, 1178, Pixel::YUV420P, 8).unwrap();
-        assert_eq!(c.bands.iter().map(|b| b.rows).sum::<u32>(), 1178);
-        assert!(c.bands.iter().all(|b| b.y0 % 16 == 0));
+        assert_eq!(c.band_specs.iter().map(|&(_, rows)| rows).sum::<u32>(), 1178);
+        assert!(c.band_specs.iter().all(|&(y0, _)| y0 % 16 == 0));
         assert_eq!(band_count(800, 8), 6);
         assert_eq!(band_count(2304, 4), 4);
         assert_eq!(band_count(100, 8), 1);
